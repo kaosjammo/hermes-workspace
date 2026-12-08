@@ -33,7 +33,8 @@ export class DraftRepository {
   }
   listContent(scopeId) {
     const prefix = this.contentPrefix(scopeId);
-    const local = window.localStorage;
+    let local;
+    try { local = window.localStorage; } catch { return []; }
     return Object.keys(local).filter(key => key.startsWith(prefix)).flatMap(key => {
       try {
         const entry = JSON.parse(local.getItem(key));
@@ -68,14 +69,22 @@ export class DraftRepository {
       activate();
       window.localStorage.setItem(`${slot}:active`, String(Date.now() + draftLeaseMs));
     };
-    let deactivate;
+    let deactivate, lockVerified = false;
+    const markLock = verified => {
+      lockVerified = verified;
+      try {
+        const local = window.localStorage;
+        const entry = JSON.parse(local.getItem(slot));
+        if (entry) local.setItem(slot, JSON.stringify({ ...entry, lock_verified: verified }));
+      } catch {}
+    };
     const activate = () => {
       if (deactivate) return;
       liveEditors.add(slot);
       releasedEditors.delete(slot);
+      markLock(false);
       let release;
       const active = new Promise(resolve => { release = resolve; });
-      void window.navigator.locks?.request(slot, () => active).catch(() => {});
       deactivate = () => {
         release();
         liveEditors.delete(slot);
@@ -83,6 +92,12 @@ export class DraftRepository {
         if (!window.navigator.locks) releasedEditors.add(slot);
         try { window.localStorage.removeItem(`${slot}:active`); } catch {}
       };
+      const releaseThisActivation = deactivate;
+      void window.navigator.locks?.request(slot, () => {
+        if (deactivate !== releaseThisActivation) return;
+        markLock(true);
+        return active;
+      }).catch(() => {});
     };
     const remove = entry => {
       if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
@@ -102,6 +117,7 @@ export class DraftRepository {
       };
       if (entry.owner === owner) return apply();
       if (!window.navigator.locks) return apply(entry.version !== 2 || releasedEditors.has(key));
+      if (entry.version === 2 && !entry.lock_verified) return apply(false);
       return window.navigator.locks.request(key, { ifAvailable: true }, lock => {
         if (!lock) throw new Error("This draft is open in another editor.");
         return apply();
@@ -110,6 +126,7 @@ export class DraftRepository {
     const put = (html, baseHtml, baseEpoch) => {
       renew();
       const entry = { version: 2, item_id: itemId, owner, html, base_html: baseHtml,
+        lock_verified: lockVerified,
         ...(baseEpoch === undefined ? {} : { base_epoch: baseEpoch }),
         token: crypto.randomUUID(), updated_at: new Date().toISOString() };
       window.localStorage.setItem(slot, JSON.stringify(entry));
@@ -134,12 +151,21 @@ export class DraftRepository {
         activate();
         return withDraft(token, (entry, canRemove) => {
           if (!deactivate) throw new Error("Reopen the page to recover this draft.");
-          const retained = put(html, baseHtml, baseEpoch);
+          let retained;
+          try {
+            retained = put(html, baseHtml, baseEpoch);
+          } catch (error) {
+            // The old SDK record stays recoverable until a save is acknowledged.
+            if (entry?.version === 1) return entry;
+            throw error;
+          }
           if (entry && entry.owner !== owner && canRemove) remove(entry);
           return retained;
         });
       },
       acknowledge: token => {
+        const legacy = this.listLegacy(scopeId, "content").find(entry => entry.item_id === itemId && entry.token === token);
+        if (legacy) return remove(legacy);
         if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
           window.localStorage.removeItem(slot);
       },

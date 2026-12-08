@@ -1825,15 +1825,18 @@ class Store:
         return self._transaction(action,expected_revision)
 
     def restore_snapshot(self, snapshot, expected_revision=None):
-        if not isinstance(snapshot,dict) or set(snapshot)-set(CATEGORIES)-{'revision','scope_id','identity'} or set(CATEGORIES)-set(snapshot):
+        if not isinstance(snapshot,dict) or set(snapshot)-set(CATEGORIES)-{'revision','scope_id','identity','dataset_epoch'} or set(CATEGORIES)-set(snapshot):
             raise StoreError('Backup must contain the complete v1 snapshot arrays')
         if len(_json({k:v for k,v in snapshot.items() if k!='scope_id'}).encode())>MAX_STATE:
             raise StoreError('Backup exceeds Workspace storage limit')
         if type(snapshot.get('revision')) is not int or snapshot['revision']<0:
             raise StoreError('Backup revision must be a nonnegative integer')
+        if 'dataset_epoch' in snapshot:
+            _identifier(snapshot['dataset_epoch'], 'dataset epoch')
         restored = copy.deepcopy(snapshot)
         restored.pop('scope_id',None)
         restored.pop('identity',None)
+        restored.pop('dataset_epoch',None)
         restored['revision'] = 0
         restored['_locks'] = {}
         if isinstance(restored.get('recents'),list):
@@ -2365,15 +2368,18 @@ def validate_backup_snapshot(snapshot):
     Derived public projections are removed; scope_id remains inert provenance.
     Lifecycle refusal/detachment and archive framing belong to interchange.
     """
-    _keys(snapshot,set(CATEGORIES)|{'revision','scope_id','identity'},set(CATEGORIES)|{'revision'})
+    _keys(snapshot,set(CATEGORIES)|{'revision','scope_id','identity','dataset_epoch'},set(CATEGORIES)|{'revision'})
     if type(snapshot['revision']) is not int or snapshot['revision']<0:
         raise StoreError('Backup revision must be a nonnegative integer')
     if 'scope_id' in snapshot:
         _identifier(snapshot['scope_id'],'scope_id')
+    if 'dataset_epoch' in snapshot:
+        _identifier(snapshot['dataset_epoch'],'dataset epoch')
     if len(_json({k:v for k,v in snapshot.items() if k!='scope_id'}).encode('utf-8'))>MAX_STATE:
         raise StoreError('Backup exceeds Workspace storage limit')
     state = copy.deepcopy(snapshot)
     state.pop('identity',None)
+    state.pop('dataset_epoch',None)
     state['_locks'] = {}
     try:
         # No __init__: these graph methods depend only on their explicit state.

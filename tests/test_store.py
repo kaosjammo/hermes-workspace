@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from workspace_plugin.store import Store, StoreError
+from workspace_plugin.store import Store, StoreError, validate_backup_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = fixture_root('store/tmp')
@@ -168,8 +168,8 @@ class StoreTests(unittest.TestCase):
         page = self.page(content='<p>Original</p>')
         snapshot = self.store.snapshot(include_identity=True)
         epoch = snapshot['dataset_epoch']
-        backup = self.store.backup_snapshot()
-        self.store.restore_snapshot(backup)
+        self.assertNotIn('dataset_epoch', validate_backup_snapshot(snapshot))
+        self.store.restore_snapshot(snapshot)
         restored = self.store.snapshot(include_identity=True)
         self.assertEqual(restored['scope_id'], snapshot['scope_id'])
         self.assertNotEqual(restored['dataset_epoch'], epoch)

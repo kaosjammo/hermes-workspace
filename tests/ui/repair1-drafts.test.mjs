@@ -318,6 +318,54 @@ test("two editors retain separate drafts and a save acknowledgement clears only 
   assert.deepEqual(second.read(), newerFirst);
 });
 
+test("a failed Web Lock registration leaves a foreign draft copy-only", async () => {
+  const shared = storage();
+  const first = new DraftRepository(shared, "local", "failed-lock").bind("scope", "page");
+  const second = new DraftRepository(shared, "local", "failed-lock").bind("scope", "page");
+  const previous = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+  Object.defineProperty(window.navigator, "locks", { configurable: true,
+    value: { request: async () => { throw new Error("Synthetic lock rejection"); } } });
+  try {
+    const retained = first.put("First draft", "Original");
+    assert.equal(retained.lock_verified, false);
+    first.release();
+    await assert.rejects(second.discard(retained.token), /original editor/);
+    await second.recover(retained.token, "Copied draft", "Original");
+    assert.deepEqual(first.read(), retained);
+  } finally {
+    first.release();
+    second.release();
+    if (previous) Object.defineProperty(window.navigator, "locks", previous);
+    else delete window.navigator.locks;
+  }
+});
+
+test("legacy SDK drafts can be recovered and discarded when browser storage is denied", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "legacy");
+  const key = repository.key("scope");
+  const entry = { version: 1, connection_id: "local", profile: "legacy", scope_id: "scope",
+    item_id: "page", html: "<p>Draft</p>", base_html: "<p>Original</p>", token: "legacy-token" };
+  sdk.set(key, [entry]);
+  const editor = repository.bind("scope", "page");
+  const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", { configurable: true,
+    get() { throw new window.DOMException("Storage denied", "SecurityError"); } });
+  try {
+    assert.deepEqual(editor.read(), entry);
+    assert.deepEqual(await editor.recover(entry.token, entry.html, entry.base_html), entry);
+    assert.deepEqual(editor.read(), entry);
+    editor.acknowledge(entry.token);
+    assert.equal(editor.read(), null);
+    sdk.set(key, [entry]);
+    await editor.discard(entry.token);
+    assert.equal(editor.read(), null);
+  } finally {
+    editor.release();
+    Object.defineProperty(window, "localStorage", previous);
+  }
+});
+
 test("opening another editor during a live save leaves its draft with the original editor", async () => {
   await act(async () => { switchConnection("local"); switchProfile("autosave-live-owner"); });
   const f = fixture({ pending: true });
