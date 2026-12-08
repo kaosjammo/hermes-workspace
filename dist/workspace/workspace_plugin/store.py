@@ -792,7 +792,7 @@ class Store:
         state['items'].append(item)
         return item
 
-    def _patch(self, state, item, patch, token=None):
+    def _patch(self, state, item, patch, token=None, expected_content=None):
         _keys(patch, {'title','content','parent_id','properties','columns'})
         self._unlocked(state,[item['id']],token)
         if 'title' in patch:
@@ -800,7 +800,13 @@ class Store:
         if 'content' in patch:
             if item['kind'] == 'folder':
                 raise StoreError('Folders have no document content')
-            item['content'] = _content(patch['content'])
+            content = _content(patch['content'])
+            if expected_content is not None:
+                if item['content'] == content:
+                    return item
+                if item['content'] != expected_content:
+                    raise StoreError('The saved page changed while you were editing.', 409)
+            item['content'] = content
         if 'parent_id' in patch:
             if item['kind'] == 'record':
                 raise StoreError('Record database ownership is immutable')
@@ -1156,7 +1162,7 @@ class Store:
         fields = {
             'set_username':({'name'},{'name'}),
             'create_item':({'kind','title','parent_id','database_id','content','properties'},{'kind','title'}),
-            'update_item':({'id','patch'},{'id','patch'}), 'open_item':({'id'},{'id'}),
+            'update_item':({'id','patch','expected_content'},{'id','patch'}), 'open_item':({'id'},{'id'}),
             'reorder_item':({'id','target_id','position'},{'id','target_id','position'}),
             'trash':({'id'},{'id'}), 'restore':({'id'},{'id'}), 'purge':({'id'},{'id'}),
             'add_comment':({'item_id','text','anchor','target_item_ids'},{'item_id','text'}),
@@ -1176,6 +1182,10 @@ class Store:
         if op not in fields:
             raise StoreError('Unknown Workspace operation')
         _keys(payload,*fields[op])
+        expected_content = None
+        if 'expected_content' in payload:
+            _keys(payload['patch'], {'content'}, {'content'})
+            expected_content = _text(payload['expected_content'], 'expected content', MAX_CONTENT, empty=True)
         if op == 'reorder_item':
             if type(revision) is not int or revision < 0:
                 raise StoreError('Navigation reordering requires the captured Workspace revision', 409)
@@ -1229,7 +1239,7 @@ class Store:
                     state['recents'] = state['recents'][:100]
                     return item
                 if op == 'update_item':
-                    return self._patch(state,item,payload['patch'])
+                    return self._patch(state,item,payload['patch'],expected_content=expected_content)
                 if op == 'set_columns':
                     return self._set_columns(state,item,payload['columns'])
                 self._unlocked(state,[item['id']])
@@ -1380,7 +1390,7 @@ class Store:
                 row['properties'] = compatible
                 row['updated_at'] = _now()
             return item
-        return self._transaction(action,revision)
+        return self._transaction(action,revision,skip_unchanged=expected_content is not None)
 
     def _targets(self, state, targets, active=False):
         if not isinstance(targets,list) or len(targets)>MAX_ITEMS or not all(isinstance(x,str) for x in targets) or len(set(targets))!=len(targets):

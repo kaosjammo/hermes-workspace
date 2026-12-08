@@ -1,4 +1,5 @@
 import {frontendRuntime} from './runtime-path.mjs';
+import { DraftRepository } from "../../frontend/drafts.mjs";
 import { test, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -58,7 +59,7 @@ const storage = () => {
     remove: (key) => data.delete(key),
   };
 };
-function fixture({ pending = false, rejectTitle = false } = {}) {
+function fixture({ pending = false, rejectTitle = false, guardContent = false } = {}) {
   const snapshots = new Map(),
     calls = [];
   let release;
@@ -98,6 +99,9 @@ function fixture({ pending = false, rejectTitle = false } = {}) {
       if (opts.body.op === "update_item") {
         if (rejectTitle && opts.body.payload.patch.title !== undefined) throw new Error("Synthetic rejected rename");
         if (pending) await new Promise((r) => (release = r));
+        if (guardContent && opts.body.payload.patch.content !== undefined &&
+            opts.body.payload.expected_content !== state.items[0].content)
+          throw new Error("The saved page changed while you were editing.");
         Object.assign(state.items[0], opts.body.payload.patch);
         state.revision++;
       }
@@ -235,12 +239,84 @@ test("disable while save is in-flight retains bytes; old acknowledgement cannot 
   await act(async () => root.render(h(Workspace, { ctx: { ...f.ctx } })));
   await tick();
   await click("Draft page");
-  await click("Recover draft");
+  assert.equal(document.querySelector("[contenteditable]").textContent, "Older in-flight");
+  assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Newer recovered local edit");
+  await click("Replace saved content");
   assert.equal(
     document.querySelector("[contenteditable]").textContent,
     "Newer recovered local edit",
   );
   await act(async () => root.render(null));
+});
+
+test("conflicting autosave preserves the original preimage and rejected draft across reload, then guards recovery itself", async () => {
+  await act(async () => { switchConnection("local"); switchProfile("autosave-conflict"); });
+  const f = fixture({ guardContent: true });
+  const saved = f.snapshot().items[0];
+  await mount(f.ctx);
+  await type("Older draft");
+  saved.content = "<p>First competing save</p>";
+  f.snapshot().revision++;
+  await tick(750);
+  const writes = () => f.calls.filter(c => c.op === "update_item");
+  assert.equal(writes()[0].payload.expected_content, "<p>Saved text</p>");
+  assert.equal(saved.content, "<p>First competing save</p>");
+  assert.equal(document.querySelector(".ws-editor").textContent, "First competing save");
+  assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
+  assert.equal(button("Retry save"), undefined);
+
+  await act(async () => root.render(null));
+  await mount({ ...f.ctx });
+  assert.equal(document.querySelector(".ws-editor").textContent, "First competing save");
+  assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
+  assert.equal(writes().length, 1);
+
+  await click("Replace saved content");
+  saved.content = "<p>Second competing save</p>";
+  f.snapshot().revision++;
+  await tick(750);
+  assert.equal(writes()[1].payload.expected_content, "<p>First competing save</p>");
+  assert.equal(document.querySelector(".ws-editor").textContent, "Second competing save");
+  assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
+
+  await click("Replace saved content");
+  await tick(750);
+  assert.equal(writes()[2].payload.expected_content, "<p>Second competing save</p>");
+  assert.equal(saved.content, "<p>Older draft</p>");
+  await click("Home");
+  assert.equal(button("Recover draft: Draft page"), undefined);
+});
+
+test("two editors retain separate drafts and a save acknowledgement clears only its own draft", () => {
+  const shared = storage();
+  const first = new DraftRepository(shared, "local", "profile").bind("scope", "page");
+  const second = new DraftRepository(shared, "local", "profile").bind("scope", "page");
+  const firstDraft = first.put("First draft", "Original");
+  const secondDraft = second.put("Second draft", "Original");
+  const newerFirst = first.put("Newer first draft", "Original", firstDraft.token);
+  second.acknowledge(secondDraft.token);
+  first.acknowledge(firstDraft.token);
+  assert.deepEqual(second.read(), newerFirst);
+});
+
+test("a newer local edit uses the preceding acknowledged save as its preimage", async () => {
+  await act(async () => { switchConnection("local"); switchProfile("autosave-queue"); });
+  const f = fixture({ pending: true, guardContent: true });
+  await mount(f.ctx);
+  await type("First edit");
+  await tick(750);
+  await type("Second edit");
+  await tick(750);
+  await act(async () => f.release());
+  await tick();
+  const writes = f.calls.filter(c => c.op === "update_item");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].payload.expected_content, "<p>First edit</p>");
+  await act(async () => f.release());
+  await tick();
+  assert.equal(f.snapshot().items[0].content, "<p>Second edit</p>");
+  await click("Home");
+  assert.equal(button("Recover draft: Draft page"), undefined);
 });
 
 

@@ -125,6 +125,45 @@ class StoreTests(unittest.TestCase):
         self.op('update_item', id=page['id'], patch={'content':'<p>gone</p>'})
         self.assertTrue(all(x['anchor_status']=='detached' for x in self.store.snapshot()['comments']))
 
+    def test_page_content_preimage_survives_workspace_polling_and_retry(self):
+        original = self.page(content='<p>Original</p>')
+        page_id = original['id']
+        other_view = Store(self.home)
+        first_save = self.op('update_item', id=page_id, patch={'content': '<p>First view</p>'},
+                             expected_content=original['content'])
+        polled = other_view.snapshot()
+        with self.assertRaises(StoreError) as conflict:
+            other_view.execute('update_item', {
+                'id': page_id, 'patch': {'content': '<p>Older draft</p>'},
+                'expected_content': original['content'], 'expected_revision': polled['revision'],
+            })
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(other_view.snapshot(), polled)
+
+        self.page(title='Unrelated change')
+        revision = self.store.snapshot()['revision']
+        result = other_view.execute('update_item', {
+            'id': page_id, 'patch': {'content': '<p>Reviewed replacement</p>'},
+            'expected_content': first_save['content'], 'expected_revision': revision,
+        })
+        self.assertEqual(result['content'], '<p>Reviewed replacement</p>')
+        revision = self.store.snapshot()['revision']
+        other_view.execute('update_item', {
+            'id': page_id, 'patch': {'content': result['content']},
+            'expected_content': first_save['content'], 'expected_revision': revision,
+        })
+        self.assertEqual(self.store.snapshot()['revision'], revision)
+
+        self.op('add_comment', item_id=page_id, text='Synthetic active run')
+        run = self.store.begin_run(page_id, 'native-session')
+        with self.assertRaisesRegex(StoreError, 'active run'):
+            other_view.execute('update_item', {
+                'id': page_id, 'patch': {'content': result['content']},
+                'expected_content': first_save['content'],
+            })
+        self.store.finish_run(run['id'], 'cancelled')
+        self.assertEqual(self.item(page_id)['content'], result['content'])
+
     def test_trash_restore_purge_and_nested_groups(self):
         folder = self.op('create_item', kind='folder', title='Folder')
         inner = self.op('create_item', kind='folder', title='Inner', parent_id=folder['id'])

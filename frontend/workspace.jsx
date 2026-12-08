@@ -847,6 +847,8 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
 function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemIndex }) {
   const descriptionPrefix = useId();
   const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap(field => drafts.list(state.scope_id, field)) : [];
+  const recoveryRows = new Map(recoverable.map(entry =>
+    [`${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}`, entry]));
   const pageRows = useMemo(() => items
     .filter(item => item.kind === "page" || item.kind === "database")
     .map(item => {
@@ -874,11 +876,11 @@ function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemI
         h(
           "ul",
           null,
-          recoverable.map((entry) => {
+          [...recoveryRows].map(([key, entry]) => {
             const page = items.find((i) => i.id === entry.item_id);
             return h(
               "li",
-              { key: `${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}` },
+              { key },
               page
                 ? h(
                     Action,
@@ -1266,8 +1268,8 @@ function Document({
   const versionDialog = localDialog === "version" || localDialog === "section-version";
   const act = (fn) => void Promise.resolve().then(fn).catch(onError);
   const safeSave = useCallback(
-    (html) => command("update_item", { id: item.id, patch: { content: html } }),
-    [command, item.id],
+    (html, baseContent) => client.savePageContent(item.id, html, baseContent),
+    [client, item.id],
   );
   const submitRun = async (explicitItemIds, review = null) => {
     client.assertCurrent();

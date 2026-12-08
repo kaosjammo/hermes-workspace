@@ -1607,11 +1607,14 @@ var DraftRepository = class {
   bind(scopeId, itemId, field = "content", propertyId = "") {
     if (field === "property" && !propertyId) throw new Error("A property draft needs its column.");
     const matches = (entry) => entry.item_id === itemId && (field !== "property" || entry.property_id === propertyId);
-    const read = () => this.list(scopeId, field).find(matches) ?? null;
-    const remove = () => this.storage.set(this.key(scopeId, field), this.list(scopeId, field).filter((entry) => !matches(entry)));
+    const read = () => this.list(scopeId, field).findLast(matches) ?? null;
+    const remove = (token) => this.storage.set(
+      this.key(scopeId, field),
+      this.list(scopeId, field).filter((entry) => !matches(entry) || entry.token !== token)
+    );
     return {
       read,
-      put: (value, baseValue) => {
+      put: (value, baseValue, previousToken) => {
         const payload = field === "title" ? { title: value, base_title: baseValue, field: "title" } : field === "property" ? { value: structuredClone(value), base_value: structuredClone(baseValue), property_id: propertyId, field: "property" } : field === "discussion" ? { draft: structuredClone(value), field: "discussion" } : { html: value, base_html: baseValue };
         const entry = {
           version: 1,
@@ -1623,15 +1626,14 @@ var DraftRepository = class {
           token: crypto.randomUUID(),
           updated_at: (/* @__PURE__ */ new Date()).toISOString()
         };
-        this.storage.set(this.key(scopeId, field), [...this.list(scopeId, field).filter((old) => !matches(old)), entry]);
-        if (read()?.token !== entry.token)
+        const keep = (old) => !matches(old) || field === "content" && old.token !== previousToken;
+        this.storage.set(this.key(scopeId, field), [...this.list(scopeId, field).filter(keep), entry]);
+        if (!this.list(scopeId, field).some((saved) => saved.token === entry.token))
           throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
         return entry;
       },
-      acknowledge: (token) => {
-        if (read()?.token === token) remove();
-      },
-      discard: remove
+      acknowledge: remove,
+      discard: (token = read()?.token) => remove(token)
     };
   }
 };
@@ -1821,6 +1823,12 @@ var StaleWorkspaceError = class extends Error {
     this.name = "StaleWorkspaceError";
   }
 };
+var ContentConflictError = class extends Error {
+  constructor() {
+    super("The saved page changed while you were editing.");
+    this.name = "ContentConflictError";
+  }
+};
 var WorkspaceClient = class {
   constructor(ctx, readOwner) {
     this.ctx = ctx;
@@ -1982,6 +1990,27 @@ var WorkspaceClient = class {
     this.queue = result.catch(() => {
     });
     return result;
+  }
+  async savePageContent(itemId, html, baseContent) {
+    const scope = this.value?.scope_id, generation = this.scopeVersion;
+    try {
+      return await this.command("update_item", {
+        id: itemId,
+        patch: { content: html },
+        expected_content: baseContent
+      });
+    } catch (error) {
+      this.assertScope(scope);
+      if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
+      await this.load().catch(() => {
+      });
+      this.assertScope(scope);
+      if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
+      const saved = this.value.items.find((item) => item.id === itemId)?.content;
+      if (typeof saved === "string" && saved !== baseContent && saved !== html)
+        throw new ContentConflictError();
+      throw error;
+    }
   }
   /** Interchange shares the same write queue, owner fence and response publication. */
   transfer(path, body) {
@@ -3437,7 +3466,7 @@ ${workspaceNavigationStyles}
 
 // frontend/rich-editor.jsx
 var import_react_dom = __toESM(require_react_dom(), 1);
-import { useEffect as useEffect3, useLayoutEffect as useLayoutEffect6, useRef as useRef8, useState as useState10 } from "react";
+import { useEffect as useEffect3, useLayoutEffect as useLayoutEffect7, useRef as useRef9, useState as useState10 } from "react";
 
 // frontend/editor-styles.mjs
 var editorStyles = `
@@ -4258,6 +4287,35 @@ function CommentHighlights({
   );
 }
 
+// frontend/rich-preview.jsx
+import { Fragment, useLayoutEffect as useLayoutEffect6, useRef as useRef8 } from "react";
+function RichPreview({ label, html, text, attachments }) {
+  const root = useRef8(null);
+  const safe = sanitizeHTML(html ?? "");
+  useLayoutEffect6(() => {
+    if (!root.current) return;
+    hydrateImages(root.current, attachments);
+    hydrateChecklists(root.current, true);
+    root.current.querySelectorAll("a").forEach((link) => {
+      link.tabIndex = -1;
+    });
+  }, [safe, attachments]);
+  return h2(
+    Fragment,
+    null,
+    h2("style", null, editorStyles),
+    h2("div", {
+      ref: root,
+      className: "ws-section-fragment",
+      role: "region",
+      "aria-label": label,
+      tabIndex: 0,
+      onClick: (event) => event.preventDefault(),
+      ...html == null ? { children: text } : { dangerouslySetInnerHTML: { __html: safe } }
+    })
+  );
+}
+
 // frontend/rich-editor.jsx
 function RichEditor({
   item,
@@ -4291,7 +4349,7 @@ function RichEditor({
   }
 }) {
   const locked = authorityLocked || interactionBlocked;
-  const root = useRef8(null), timer = useRef8(null), draft = useRef8(null), saving = useRef8(Promise.resolve()), latest = useRef8({ item, locked, onSave, onText, onError });
+  const root = useRef9(null), timer = useRef9(null), draft = useRef9(null), baseContent = useRef9(item.content ?? ""), saving = useRef9(Promise.resolve()), latest = useRef9({ item, locked, onSave, onText, onError });
   latest.current = {
     item,
     locked: authorityLocked,
@@ -4300,21 +4358,21 @@ function RichEditor({
     onText,
     onError
   };
-  const mounted = useRef8(true), retained = useRef8(null);
-  const pendingSave = useRef8(0), editRevision = useRef8(0);
-  const uploading = useRef8(null), [imageBusy, setImageBusy] = useState10(false);
-  const history = useRef8(new EditorHistory());
+  const mounted = useRef9(true), retained = useRef9(null);
+  const pendingSave = useRef9(0), editRevision = useRef9(0);
+  const uploading = useRef9(null), [imageBusy, setImageBusy] = useState10(false);
+  const history = useRef9(new EditorHistory());
   const [recovery, setRecovery] = useState10(() => draftBuffer?.read() ?? null);
   const [blockStyle, setBlockStyle] = useState10("p");
   const [formats, setFormats] = useState10({});
-  const recoveryRef = useRef8(recovery);
+  const recoveryRef = useRef9(recovery);
   recoveryRef.current = recovery;
   const [status, setStatus] = useState10("Saved"), [saveError, setSaveError] = useState10(""), [dialog, setDialog] = useState10(null), [selection, setSelection] = useState10(null), [floating, setFloating] = useState10(null), [formatting, setFormatting] = useState10(false);
-  const suppressedSelection = useRef8(null);
-  const selectionToolbar = useRef8(null), stylePickerOpen = useRef8(false), dialogRef = useRef8(null);
+  const suppressedSelection = useRef9(null);
+  const selectionToolbar = useRef9(null), stylePickerOpen = useRef9(false), dialogRef = useRef9(null);
   dialogRef.current = dialog;
-  const composing = useRef8(false);
-  const range = useRef8(null), image = useRef8(null);
+  const composing = useRef9(false);
+  const range = useRef9(null), image = useRef9(null);
   const decorate = () => {
     hydrateImages(root.current, attachments);
     hydrateChecklists(
@@ -4322,8 +4380,19 @@ function RichEditor({
       latest.current.locked || latest.current.interactionBlocked || Boolean(recoveryRef.current)
     );
   };
+  const retainDraft = (html) => {
+    try {
+      retained.current = draftBuffer?.put(html, baseContent.current, retained.current?.token) ?? null;
+      return retained.current;
+    } catch (error) {
+      latest.current.onError(error);
+      return retained.current?.html === html ? retained.current : null;
+    }
+  };
   const flushContent = () => {
     clearTimeout(timer.current);
+    if (recoveryRef.current && !recoveryRef.current.token)
+      return Promise.reject(new Error("Copy the unsaved draft before leaving this page."));
     if (draft.current === null) return saving.current;
     if (recoveryRef.current)
       return Promise.reject(
@@ -4342,19 +4411,32 @@ function RichEditor({
         throw new Error(
           "This page is read-only while Hermes is working. Your unsaved text remains in the editor."
         );
-      await save(html);
+      return save(html, baseContent.current);
     }).then(
-      () => {
-        if (savedToken) draftBuffer?.acknowledge(savedToken);
-        if (mounted.current && revision === editRevision.current && draft.current === null)
-          setStatus("Saved");
+      (result) => {
+        baseContent.current = result?.content ?? html;
+        if (revision === editRevision.current) {
+          const token = retained.current?.token ?? savedToken;
+          if (token) draftBuffer?.acknowledge(token);
+          retained.current = null;
+          if (mounted.current) setStatus("Saved");
+        } else if (retained.current && mounted.current) {
+          retainDraft(retained.current.html);
+        }
       },
       (error) => {
         if (revision === editRevision.current) {
-          if (draft.current === null) draft.current = html;
           if (mounted.current) {
             setStatus("Not saved");
             setSaveError(errorMessage(error));
+          }
+          if (error instanceof ContentConflictError && mounted.current) {
+            const conflict = retainDraft(html) ?? { html, base_html: baseContent.current };
+            draft.current = null;
+            recoveryRef.current = conflict;
+            setRecovery(conflict);
+          } else if (draft.current === null) {
+            draft.current = html;
           }
         }
         throw new UnsavedEditError(
@@ -4365,6 +4447,7 @@ function RichEditor({
     );
     const settled = promise.finally(() => {
       pendingSave.current--;
+      if (saving.current === settled && recoveryRef.current) saving.current = Promise.resolve();
     });
     saving.current = settled;
     settled.catch(() => {
@@ -4387,28 +4470,27 @@ function RichEditor({
       clearTimeout(timer.current);
     };
   }, []);
-  useLayoutEffect6(() => {
+  useLayoutEffect7(() => {
     if (!root.current) return;
     const clean = sanitizeHTML(item.content);
-    if (draft.current === null && pendingSave.current === 0 && editorHTML(root.current) !== clean) {
-      root.current.innerHTML = clean;
-      history.current.reset(root.current);
+    if (draft.current === null && pendingSave.current === 0) {
+      baseContent.current = item.content ?? "";
+      if (editorHTML(root.current) !== clean) {
+        root.current.innerHTML = clean;
+        history.current.reset(root.current);
+      }
     }
     decorate();
     if (history.current.index < 0) history.current.reset(root.current);
     onText(root.current.textContent);
-  }, [item.content, locked, attachments, recovery]);
+  }, [item.content, locked, attachments, recovery, status]);
   const changed = (_event, recordHistory = true) => {
     if (latest.current.locked || latest.current.interactionBlocked || recoveryRef.current)
       return;
     if (recordHistory) history.current.record(root.current);
     draft.current = editorHTML(root.current);
     editRevision.current++;
-    try {
-      retained.current = draftBuffer?.put(draft.current, item.content) ?? null;
-    } catch (error) {
-      latest.current.onError(error);
-    }
+    retainDraft(draft.current);
     decorate();
     latest.current.onText(root.current.textContent);
     setStatus("Unsaved changes");
@@ -4822,6 +4904,26 @@ function RichEditor({
       )
     )
   );
+  const restoreDraft = () => {
+    root.current.innerHTML = sanitizeHTML(recovery.html);
+    baseContent.current = item.content ?? "";
+    retained.current = recovery;
+    recoveryRef.current = null;
+    setRecovery(null);
+    draft.current = editorHTML(root.current);
+    editRevision.current++;
+    decorate();
+    history.current.reset(root.current);
+    retainDraft(draft.current);
+    onText(root.current.textContent);
+    setStatus("Unsaved recovered draft");
+    setSaveError("");
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => void flush().catch(onError), 650);
+    root.current.focus();
+  };
+  const savedContent = item.content ?? "";
+  const replaceSaved = recovery && recovery.base_html !== savedContent && recovery.html !== savedContent;
   return h2(
     "section",
     { className: "ws-rich-editor", "aria-label": "Visual editor" },
@@ -4832,43 +4934,26 @@ function RichEditor({
       h2(
         "span",
         null,
-        "Recoverable draft retained for this source. Recovering replaces the editor text and autosaves it. ",
-        recovery.base_html !== item.content ? "The saved page has also changed; review before recovering." : ""
+        replaceSaved ? "The saved page changed. Review your draft before replacing the saved content." : "Recoverable draft retained for this source."
       ),
+      replaceSaved ? h2(
+        "details",
+        null,
+        h2("summary", null, "Review draft"),
+        h2(RichPreview, { label: "Unsaved draft", html: recovery.html, attachments }),
+        h2(Action, { disabled: locked, onClick: restoreDraft }, "Replace saved content")
+      ) : h2(Action, { disabled: locked, onClick: restoreDraft }, "Recover draft"),
       h2(
         Action,
         {
-          disabled: locked,
           onClick: () => {
-            root.current.innerHTML = sanitizeHTML(recovery.html);
+            if (recovery.token) draftBuffer?.discard(recovery.token);
+            retained.current = null;
             recoveryRef.current = null;
             setRecovery(null);
-            draft.current = editorHTML(root.current);
-            editRevision.current++;
-            decorate();
-            history.current.reset(root.current);
-            try {
-              retained.current = draftBuffer?.put(draft.current, item.content) ?? null;
-            } catch (error) {
-              onError(error);
-            }
-            onText(root.current.textContent);
-            setStatus("Unsaved recovered draft");
-            clearTimeout(timer.current);
-            timer.current = setTimeout(
-              () => void flush().catch(onError),
-              650
-            );
-          }
-        },
-        "Recover draft"
-      ),
-      h2(
-        Action,
-        {
-          onClick: () => {
-            draftBuffer?.discard();
-            setRecovery(null);
+            setStatus("Saved");
+            setSaveError("");
+            root.current.focus();
           }
         },
         "Discard retained draft"
@@ -5127,7 +5212,7 @@ function RichEditor({
         "Unsaved changes": "Unsaved content",
         "Unsaved recovered draft": "Unsaved recovered content"
       }[status] ?? status,
-      status === "Not saved" && h2(
+      status === "Not saved" && !recovery && h2(
         Action,
         {
           disabled: locked || Boolean(recovery),
@@ -5254,35 +5339,6 @@ function RichEditor({
           );
         }
       }
-    })
-  );
-}
-
-// frontend/rich-preview.jsx
-import { Fragment, useLayoutEffect as useLayoutEffect7, useRef as useRef9 } from "react";
-function RichPreview({ label, html, text, attachments }) {
-  const root = useRef9(null);
-  const safe = sanitizeHTML(html ?? "");
-  useLayoutEffect7(() => {
-    if (!root.current) return;
-    hydrateImages(root.current, attachments);
-    hydrateChecklists(root.current, true);
-    root.current.querySelectorAll("a").forEach((link) => {
-      link.tabIndex = -1;
-    });
-  }, [safe, attachments]);
-  return h2(
-    Fragment,
-    null,
-    h2("style", null, editorStyles),
-    h2("div", {
-      ref: root,
-      className: "ws-section-fragment",
-      role: "region",
-      "aria-label": label,
-      tabIndex: 0,
-      onClick: (event) => event.preventDefault(),
-      ...html == null ? { children: text } : { dangerouslySetInnerHTML: { __html: safe } }
     })
   );
 }
@@ -9209,6 +9265,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
 function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemIndex }) {
   const descriptionPrefix = useId7();
   const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap((field) => drafts.list(state.scope_id, field)) : [];
+  const recoveryRows = new Map(recoverable.map((entry) => [`${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}`, entry]));
   const pageRows = useMemo4(
     () => items.filter((item) => item.kind === "page" || item.kind === "database").map((item) => {
       const context = contexts?.get(item.id), description = `${descriptionPrefix}-${item.id}`;
@@ -9238,11 +9295,11 @@ function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemI
       h2(
         "ul",
         null,
-        recoverable.map((entry) => {
+        [...recoveryRows].map(([key, entry]) => {
           const page = items.find((i) => i.id === entry.item_id);
           return h2(
             "li",
-            { key: `${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}` },
+            { key },
             page ? h2(
               Action,
               { onClick: () => onOpen(page.id) },
@@ -9642,8 +9699,8 @@ function Document({
   const versionDialog = localDialog === "version" || localDialog === "section-version";
   const act = (fn) => void Promise.resolve().then(fn).catch(onError);
   const safeSave = useCallback4(
-    (html) => command("update_item", { id: item.id, patch: { content: html } }),
-    [command, item.id]
+    (html, baseContent) => client.savePageContent(item.id, html, baseContent),
+    [client, item.id]
   );
   const submitRun = async (explicitItemIds, review = null) => {
     client.assertCurrent();
