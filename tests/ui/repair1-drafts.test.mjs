@@ -394,6 +394,20 @@ test("new SDK fallback drafts survive reload and remain independent of another e
   }
 });
 
+test("an SDK backed by the same browser storage cannot clear its editor's browser record", () => {
+  const sdk = {
+    get: (key, fallback) => JSON.parse(window.localStorage.getItem(key)) ?? fallback,
+    set: (key, value) => window.localStorage.setItem(key, JSON.stringify(value)),
+    remove: key => window.localStorage.removeItem(key),
+  };
+  const repository = new DraftRepository(sdk, "local", "shared-physical-storage");
+  const first = repository.bind("scope", "page");
+  const second = repository.bind("scope", "page");
+  const retained = first.put("Draft", "Original");
+  first.release();
+  assert.deepEqual(second.read(), retained);
+});
+
 test("opening another editor during a live save leaves its draft with the original editor", async () => {
   await act(async () => { switchConnection("local"); switchProfile("autosave-live-owner"); });
   const f = fixture({ pending: true });

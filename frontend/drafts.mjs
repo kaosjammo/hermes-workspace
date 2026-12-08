@@ -38,7 +38,7 @@ export class DraftRepository {
   listContent(scopeId) {
     const prefix = this.contentPrefix(scopeId);
     const sdk = this.sdkOwners(prefix).flatMap(owner => {
-      const entry = this.storage.get(prefix + owner, null);
+      const entry = this.storage.get(`${prefix}${owner}:sdk-record`, null);
       return entry?.version === 2 && entry.owner === owner ? [entry] : [];
     });
     let local;
@@ -57,7 +57,7 @@ export class DraftRepository {
   available(scopeId, entry, owner) {
     if (entry.version !== 2 || entry.owner === owner) return true;
     const slot = this.contentPrefix(scopeId) + entry.owner;
-    const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:active`, 0)
+    const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:sdk-active`, 0)
       : Number(window.localStorage.getItem(`${slot}:active`));
     return !liveEditors.has(slot) && !(lease > Date.now());
   }
@@ -72,6 +72,7 @@ export class DraftRepository {
   }
   bindContent(scopeId, itemId) {
     const prefix = this.contentPrefix(scopeId), owner = crypto.randomUUID(), slot = prefix + owner;
+    const sdkSlot = `${slot}:sdk-record`, sdkLease = `${slot}:sdk-active`;
     const entries = () => [...this.listLegacy(scopeId, "content"), ...this.listContent(scopeId)]
       .filter(entry => entry.item_id === itemId);
     const registerSdkOwner = () => {
@@ -95,13 +96,13 @@ export class DraftRepository {
       activate();
       const expires = Date.now() + draftLeaseMs;
       try { window.localStorage.setItem(`${slot}:active`, String(expires)); } catch {}
-      if (this.storage.get(slot, null)) this.storage.set(`${slot}:active`, expires);
+      if (this.storage.get(sdkSlot, null)) this.storage.set(sdkLease, expires);
     };
     let deactivate, lockVerified = false;
     const markLock = verified => {
       lockVerified = verified;
-      const sdkEntry = this.storage.get(slot, null);
-      if (sdkEntry) this.storage.set(slot, { ...sdkEntry, lock_verified: verified });
+      const sdkEntry = this.storage.get(sdkSlot, null);
+      if (sdkEntry) this.storage.set(sdkSlot, { ...sdkEntry, lock_verified: verified });
       try {
         const local = window.localStorage;
         const entry = JSON.parse(local.getItem(slot));
@@ -121,7 +122,7 @@ export class DraftRepository {
         deactivate = undefined;
         if (!window.navigator.locks) releasedEditors.add(slot);
         try { window.localStorage.removeItem(`${slot}:active`); } catch {}
-        if (this.storage.get(slot, null)) this.storage.remove?.(`${slot}:active`);
+        if (this.storage.get(sdkSlot, null)) this.storage.remove?.(sdkLease);
       };
       const releaseThisActivation = deactivate;
       void window.navigator.locks?.request(slot, () => {
@@ -131,7 +132,7 @@ export class DraftRepository {
       }).catch(() => {});
     };
     const remove = entry => {
-      if (entry.storage_kind === "sdk") this.storage.remove(prefix + entry.owner);
+      if (entry.storage_kind === "sdk") this.storage.remove(`${prefix}${entry.owner}:sdk-record`);
       else if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
       else this.storage.set(this.key(scopeId),
         this.listLegacy(scopeId, "content").filter(old => old.token !== entry.token));
@@ -164,15 +165,15 @@ export class DraftRepository {
       try {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
-          if (this.storage.get(slot, null)) this.storage.remove(slot);
+          if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
           return entry;
         }
       } catch {}
       registerSdkOwner();
       const fallback = { ...entry, storage_kind: "sdk" };
-      this.storage.set(`${slot}:active`, Date.now() + draftLeaseMs);
-      this.storage.set(slot, fallback);
-      if (this.storage.get(slot, null)?.token !== entry.token)
+      this.storage.set(sdkLease, Date.now() + draftLeaseMs);
+      this.storage.set(sdkSlot, fallback);
+      if (this.storage.get(sdkSlot, null)?.token !== entry.token)
         throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
       return fallback;
     };
@@ -208,7 +209,7 @@ export class DraftRepository {
       acknowledge: token => {
         const legacy = this.listLegacy(scopeId, "content").find(entry => entry.item_id === itemId && entry.token === token);
         if (legacy) return remove(legacy);
-        const sdk = this.storage.get(slot, null);
+        const sdk = this.storage.get(sdkSlot, null);
         if (sdk?.token === token) return remove(sdk);
         if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
           window.localStorage.removeItem(slot);
