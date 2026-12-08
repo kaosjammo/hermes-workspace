@@ -18,7 +18,7 @@ async function settle(){await page.evaluate(()=>document.fonts.ready);await page
 async function capture(name){await settle();const file=out+'/screenshots/'+run+'-'+name+'.png';await page.screenshot({path:file,fullPage:true});receipt.screenshots.push({name,path:file,sha256:createHash('sha256').update(await fs.readFile(file)).digest('hex')});}
 async function openPage(name){await page.locator('.ws-nav').getByRole('button',{name,exact:true}).first().click();await page.locator('.ws-bubble-summary').first().waitFor();await settle();}
 async function openThread(){await page.locator('.ws-bubble-summary').first().click();await page.locator('.ws-reply').first().waitFor();await settle();}
-async function username(){await button('Workspace menu').click();await page.getByRole('menuitem',{name:'set username',exact:true}).click();await page.getByRole('dialog',{name:'Set username'}).waitFor();}
+async function username(){await button('Workspace menu').click();await page.getByRole('menuitem',{name:'Set username',exact:true}).click();await page.getByRole('dialog',{name:'Set username'}).waitFor();}
 async function saveName(name){await username();await page.getByRole('textbox',{name:'Username',exact:true}).fill(name);await button('Save').click();await page.getByRole('dialog',{name:'Set username'}).waitFor({state:'hidden'});}
 async function selectShared(profile){await page.evaluate(profile=>{window.issue10.switchProfile(profile);window.issue10.selectShared(true)},profile);await page.locator('.ws-nav').waitFor();await openPage('Shared garden notes');await openThread();}
 async function disclosure(trigger,name,label){

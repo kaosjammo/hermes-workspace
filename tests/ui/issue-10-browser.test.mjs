@@ -20,7 +20,7 @@ async function settled(){await page.evaluate(()=>document.fonts.ready);await pag
 async function capture(name){await settled();const file=out+'/screenshots/'+run+'-'+name+'.png';await page.screenshot({path:file,fullPage:true});receipt.screenshots.push({name,path:file,sha256:createHash('sha256').update(await fs.readFile(file)).digest('hex')});}
 async function openPage(){await page.locator('.ws-nav').getByRole('button',{name:'River garden notes',exact:true}).first().click();await page.locator('.ws-bubble-summary').first().waitFor();await settled();}
 async function openThread(){await page.locator('.ws-bubble-summary').first().click();await page.locator('.ws-reply').first().waitFor();}
-async function username(){await button('Workspace menu').click();await page.getByRole('menuitem',{name:'set username',exact:true}).click();await page.getByRole('dialog',{name:'Set username'}).waitFor();}
+async function username(){await button('Workspace menu').click();await page.getByRole('menuitem',{name:'Set username',exact:true}).click();await page.getByRole('dialog',{name:'Set username'}).waitFor();}
 async function saveName(name){await username();await page.getByRole('textbox',{name:'Username',exact:true}).fill(name);await page.getByRole('textbox',{name:'Username',exact:true}).press('Enter');await page.getByRole('dialog',{name:'Set username'}).waitFor({state:'hidden'});}
 try{
  await page.goto('http://127.0.0.1:19570');await page.locator('.ws-nav').waitFor();await openPage();await openThread();

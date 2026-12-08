@@ -591,7 +591,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
         compactHeader && h(Action, { onClick: () => act(home) }, "Home"),
         compactHeader && h(Action, { disabled: !state, onClick: (_event, opener) => create("page", opener) }, "New page"),
         h(Action, { disabled: !state, onClick: () => act(async () => { await flush.current(); await refresh(); setError(""); }) }, "Reload state"),
-        h(Action, { disabled: !state, onClick: (_event, opener) => setUsernameDialog({opener}) }, "set username"),
+        h(Action, { disabled: !state, onClick: (_event, opener) => setUsernameDialog({opener}) }, "Set username"),
         h(
           Action,
           { disabled: !state, onClick: (_event, opener) => create("folder", opener) },
