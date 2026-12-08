@@ -1795,10 +1795,15 @@ var DraftRepository = class {
         }
       }
       if (entry.version === 2 && !entry.lock_verified && !released) return apply(false);
+      const activation = deactivate;
       return new Promise((resolve, reject) => {
         window.navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
           if (!lock) throw new Error("This draft is open in another editor.");
           const result = await apply();
+          if (result?.token === token && (closed || activation !== deactivate)) {
+            resolve({ ...result, token: void 0 });
+            return;
+          }
           resolve(result);
           if (result?.token === token) return hold(result);
         }).catch(reject);

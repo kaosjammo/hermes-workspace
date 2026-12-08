@@ -568,6 +568,41 @@ test("an SDK write queued before release can be recovered and discarded immediat
   }
 });
 
+test("closing during failed quota recovery cannot leave the original record locked", async () => {
+  const sdk = storage(), lockHarness = withWebLocks();
+  const repository = new DraftRepository(sdk, "local", "closed-quota-recovery");
+  const original = repository.bind("scope", "page"), recovering = repository.bind("scope", "page");
+  const later = repository.bind("scope", "page");
+  original.put("Retained draft", "Original");
+  await tick();
+  const draft = original.read();
+  original.release();
+  await tick();
+  const directoryKey = repository.contentPrefix("scope") + "sdk-directory";
+  let unblock;
+  const directory = lockHarness.locks.request(directoryKey, () => new Promise(resolve => { unblock = resolve; }));
+  sdk.set = () => { throw new Error("Storage full"); };
+  const setItem = window.Storage.prototype.setItem;
+  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  try {
+    const recovery = recovering.recover(draft.token, draft.html, draft.base_html);
+    await tick();
+    recovering.release();
+    unblock();
+    await directory;
+    assert.equal((await recovery).token, undefined);
+    await tick();
+    assert.equal(later.read().token, draft.token);
+    await later.discard(draft.token);
+    assert.equal(later.read(), null);
+  } finally {
+    unblock?.();
+    recovering.release();
+    window.Storage.prototype.setItem = setItem;
+    lockHarness.restore();
+  }
+});
+
 test("an earlier save acknowledgement cannot replace a newer draft queued for SDK storage", async () => {
   await act(async () => { switchConnection("local"); switchProfile("pending-fallback-rebase"); });
   const f = fixture({ pending: true, guardContent: true });
