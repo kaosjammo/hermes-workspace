@@ -196,6 +196,29 @@ test("queued and in-flight writes retain captured storage scope even if same-sou
   assert.equal(calls.length, 1);
   assert.equal(client.snapshot().scope_id, "replacement");
 });
+
+test("a delayed autosave cannot capture a replacement dataset with the same item and preimage", async () => {
+  const wait = deferred(), calls = [];
+  const client = new WorkspaceClient({ rest: async (_path, opts) => {
+    calls.push(opts.body);
+    if (calls.length === 1) return wait.promise;
+    return { result: {}, state: replacement };
+  } }, () => ["same-route", 1]);
+  const item = { id: "same-id", content: "<p>Original</p>" };
+  const original = { ...state(), items: [item] };
+  const replacement = { ...original, scope_id: "replacement", revision: 2 };
+  client.accept(original);
+  const source = { scope: original.scope_id, generation: client.scopeVersion };
+  const first = client.savePageContent(item.id, "<p>First</p>", item.content, source);
+  const queued = first.catch(() => client.savePageContent(item.id, "<p>Queued</p>", item.content, source));
+  await Promise.resolve();
+  client.accept(replacement);
+  wait.resolve({ result: item, state: original });
+  await assert.rejects(first, StaleWorkspaceError);
+  await assert.rejects(queued, StaleWorkspaceError);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(client.snapshot().items, [item]);
+});
 test("late GET cannot rebind a newer same-route storage scope", async () => {
   const wait = deferred();
   const client = new WorkspaceClient({ rest: async () => wait.promise }, () => [

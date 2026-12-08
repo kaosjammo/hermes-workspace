@@ -1587,6 +1587,7 @@ function PageTitle({ item, locked: authorityLocked, interactionBlocked = false, 
 }
 
 // frontend/drafts.mjs
+var draftLeaseMs = 12e4;
 var DraftRepository = class {
   constructor(storage, connectionId, profile) {
     this.storage = storage;
@@ -1604,17 +1605,41 @@ var DraftRepository = class {
     const entries = this.storage.get(this.key(scopeId, field), []);
     return Array.isArray(entries) ? entries.filter((entry) => entry?.version === 1 && entry.connection_id === this.connectionId && entry.profile === this.profile && entry.scope_id === scopeId && typeof entry.item_id === "string" && typeof entry.token === "string" && (field === "property" ? typeof entry.property_id === "string" && Object.hasOwn(entry, "value") : field === "discussion" ? entry.draft && typeof entry.draft === "object" && !Array.isArray(entry.draft) : typeof entry[field === "title" ? "title" : "html"] === "string")) : [];
   }
+  available(scopeId, entry, owner) {
+    return !entry.owner || entry.owner === owner || !(this.storage.get(this.leaseKey(scopeId, entry.owner), 0) > Date.now());
+  }
+  leaseKey(scopeId, owner) {
+    return `${this.key(scopeId)}:editor:${owner}`;
+  }
+  recoverable(scopeId, field) {
+    return this.list(scopeId, field).filter((entry) => field !== "content" || this.available(scopeId, entry));
+  }
   bind(scopeId, itemId, field = "content", propertyId = "") {
     if (field === "property" && !propertyId) throw new Error("A property draft needs its column.");
     const matches = (entry) => entry.item_id === itemId && (field !== "property" || entry.property_id === propertyId);
-    const read = () => this.list(scopeId, field).findLast(matches) ?? null;
-    const remove = (token) => this.storage.set(
-      this.key(scopeId, field),
-      this.list(scopeId, field).filter((entry) => !matches(entry) || entry.token !== token)
-    );
+    const owner = field === "content" ? crypto.randomUUID() : void 0;
+    const available = (entry) => field !== "content" || this.available(scopeId, entry, owner);
+    const read = () => this.list(scopeId, field).findLast((entry) => matches(entry) && available(entry)) ?? null;
+    const remove = (token) => {
+      const entries = this.list(scopeId, field);
+      const entry = entries.find((candidate) => matches(candidate) && candidate.token === token);
+      if (!entry) return;
+      if (!available(entry)) throw new Error("This draft is open in another editor.");
+      this.storage.set(this.key(scopeId, field), entries.filter((candidate) => candidate !== entry));
+    };
+    const renew = () => {
+      if (owner) this.storage.set(this.leaseKey(scopeId, owner), Date.now() + draftLeaseMs);
+    };
     return {
       read,
+      renew,
+      release: () => {
+        if (owner) this.storage.remove?.(this.leaseKey(scopeId, owner));
+      },
       put: (value, baseValue, previousToken) => {
+        const entries = this.list(scopeId, field);
+        const previous = entries.find((entry2) => matches(entry2) && entry2.token === previousToken);
+        if (previous && !available(previous)) throw new Error("This draft is open in another editor.");
         const payload = field === "title" ? { title: value, base_title: baseValue, field: "title" } : field === "property" ? { value: structuredClone(value), base_value: structuredClone(baseValue), property_id: propertyId, field: "property" } : field === "discussion" ? { draft: structuredClone(value), field: "discussion" } : { html: value, base_html: baseValue };
         const entry = {
           version: 1,
@@ -1623,11 +1648,13 @@ var DraftRepository = class {
           scope_id: scopeId,
           item_id: itemId,
           ...payload,
+          ...owner ? { owner } : {},
           token: crypto.randomUUID(),
           updated_at: (/* @__PURE__ */ new Date()).toISOString()
         };
         const keep = (old) => !matches(old) || field === "content" && old.token !== previousToken;
-        this.storage.set(this.key(scopeId, field), [...this.list(scopeId, field).filter(keep), entry]);
+        renew();
+        this.storage.set(this.key(scopeId, field), [...entries.filter(keep), entry]);
         if (!this.list(scopeId, field).some((saved) => saved.token === entry.token))
           throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
         return entry;
@@ -1991,25 +2018,35 @@ var WorkspaceClient = class {
     });
     return result;
   }
-  async savePageContent(itemId, html, baseContent) {
-    const scope = this.value?.scope_id, generation = this.scopeVersion;
-    try {
-      return await this.command("update_item", {
-        id: itemId,
-        patch: { content: html },
-        expected_content: baseContent
-      });
-    } catch (error) {
+  async savePageContent(itemId, html, baseContent, { scope, generation }) {
+    const assertSource = () => {
       this.assertScope(scope);
       if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
+    };
+    assertSource();
+    const payload = { id: itemId, patch: { content: html }, expected_content: baseContent };
+    const savedItem = (state) => state.items.find((item) => item.id === itemId);
+    try {
+      return await this.command("update_item", payload);
+    } catch (error) {
+      assertSource();
       await this.load().catch(() => {
       });
-      this.assertScope(scope);
-      if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
-      const saved = this.value.items.find((item) => item.id === itemId)?.content;
-      if (typeof saved === "string" && saved !== baseContent && saved !== html)
+      assertSource();
+      const item = savedItem(this.value);
+      if (typeof item?.content !== "string" || item.deleted_at || item.content === baseContent)
+        throw error;
+      if (item.content === html) return item;
+      try {
+        return await this.command("update_item", (state) => {
+          const latest = savedItem(state);
+          if (latest?.content !== item.content || latest.deleted_at) throw error;
+          return payload;
+        });
+      } catch {
+        assertSource();
         throw new ContentConflictError();
-      throw error;
+      }
     }
   }
   /** Interchange shares the same write queue, owner fence and response publication. */
@@ -4470,6 +4507,22 @@ function RichEditor({
       clearTimeout(timer.current);
     };
   }, []);
+  useEffect3(() => {
+    if (!draftBuffer) return;
+    const renew = () => {
+      if (retained.current?.token) draftBuffer.renew?.();
+    };
+    const release = () => draftBuffer.release?.();
+    const heartbeat = setInterval(renew, 15e3);
+    window.addEventListener("pagehide", release);
+    window.addEventListener("pageshow", renew);
+    return () => {
+      clearInterval(heartbeat);
+      window.removeEventListener("pagehide", release);
+      window.removeEventListener("pageshow", renew);
+      release();
+    };
+  }, [draftBuffer]);
   useLayoutEffect7(() => {
     if (!root.current) return;
     const clean = sanitizeHTML(item.content);
@@ -4905,16 +4958,22 @@ function RichEditor({
     )
   );
   const restoreDraft = () => {
-    root.current.innerHTML = sanitizeHTML(recovery.html);
-    baseContent.current = item.content ?? "";
-    retained.current = recovery;
+    const clean = sanitizeHTML(recovery.html);
+    const expectedContent = item.content ?? "";
+    try {
+      retained.current = draftBuffer?.put(clean, expectedContent, recovery.token) ?? null;
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    root.current.innerHTML = clean;
+    baseContent.current = expectedContent;
     recoveryRef.current = null;
     setRecovery(null);
     draft.current = editorHTML(root.current);
     editRevision.current++;
     decorate();
     history.current.reset(root.current);
-    retainDraft(draft.current);
     onText(root.current.textContent);
     setStatus("Unsaved recovered draft");
     setSaveError("");
@@ -4947,7 +5006,12 @@ function RichEditor({
         Action,
         {
           onClick: () => {
-            if (recovery.token) draftBuffer?.discard(recovery.token);
+            try {
+              if (recovery.token) draftBuffer?.discard(recovery.token);
+            } catch (error) {
+              onError(error);
+              return;
+            }
             retained.current = null;
             recoveryRef.current = null;
             setRecovery(null);
@@ -9264,7 +9328,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
 }
 function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemIndex }) {
   const descriptionPrefix = useId7();
-  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap((field) => drafts.list(state.scope_id, field)) : [];
+  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap((field) => drafts.recoverable(state.scope_id, field)) : [];
   const recoveryRows = new Map(recoverable.map((entry) => [`${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}`, entry]));
   const pageRows = useMemo4(
     () => items.filter((item) => item.kind === "page" || item.kind === "database").map((item) => {
@@ -9698,9 +9762,10 @@ function Document({
   const dialogVersions = localDialog === "section-version" ? sectionVersions : preRunVersions;
   const versionDialog = localDialog === "version" || localDialog === "section-version";
   const act = (fn) => void Promise.resolve().then(fn).catch(onError);
+  const scope = state.scope_id, generation = client.scopeVersion;
   const safeSave = useCallback4(
-    (html, baseContent) => client.savePageContent(item.id, html, baseContent),
-    [client, item.id]
+    (html, baseContent) => client.savePageContent(item.id, html, baseContent, { scope, generation }),
+    [client, item.id, scope, generation]
   );
   const submitRun = async (explicitItemIds, review = null) => {
     client.assertCurrent();

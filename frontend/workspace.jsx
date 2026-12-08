@@ -846,7 +846,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
 }
 function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemIndex }) {
   const descriptionPrefix = useId();
-  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap(field => drafts.list(state.scope_id, field)) : [];
+  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap(field => drafts.recoverable(state.scope_id, field)) : [];
   const recoveryRows = new Map(recoverable.map(entry =>
     [`${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}`, entry]));
   const pageRows = useMemo(() => items
@@ -1267,10 +1267,10 @@ function Document({
   const dialogVersions = localDialog === "section-version" ? sectionVersions : preRunVersions;
   const versionDialog = localDialog === "version" || localDialog === "section-version";
   const act = (fn) => void Promise.resolve().then(fn).catch(onError);
-  const safeSave = useCallback(
-    (html, baseContent) => client.savePageContent(item.id, html, baseContent),
-    [client, item.id],
-  );
+  const scope = state.scope_id, generation = client.scopeVersion;
+  const safeSave = useCallback((html, baseContent) =>
+    client.savePageContent(item.id, html, baseContent, { scope, generation }),
+  [client, item.id, scope, generation]);
   const submitRun = async (explicitItemIds, review = null) => {
     client.assertCurrent();
     if (

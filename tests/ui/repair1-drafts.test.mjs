@@ -59,7 +59,7 @@ const storage = () => {
     remove: (key) => data.delete(key),
   };
 };
-function fixture({ pending = false, rejectTitle = false, guardContent = false } = {}) {
+function fixture({ pending = false, rejectTitle = false, guardContent = false, loseSave = false } = {}) {
   const snapshots = new Map(),
     calls = [];
   let release;
@@ -98,12 +98,21 @@ function fixture({ pending = false, rejectTitle = false, guardContent = false } 
       calls.push({ key: key(), ...opts.body });
       if (opts.body.op === "update_item") {
         if (rejectTitle && opts.body.payload.patch.title !== undefined) throw new Error("Synthetic rejected rename");
+        const content = opts.body.payload.patch.content?.replaceAll("<b>", "<strong>").replaceAll("</b>", "</strong>");
+        if (guardContent && content !== undefined) {
+          if (state.items[0].content === content)
+            return { result: structuredClone(state.items[0]), state: structuredClone(state) };
+          if (opts.body.payload.expected_content !== state.items[0].content)
+            throw new Error("The saved page changed while you were editing.");
+        }
         if (pending) await new Promise((r) => (release = r));
-        if (guardContent && opts.body.payload.patch.content !== undefined &&
-            opts.body.payload.expected_content !== state.items[0].content)
-          throw new Error("The saved page changed while you were editing.");
         Object.assign(state.items[0], opts.body.payload.patch);
+        if (content !== undefined) state.items[0].content = content;
         state.revision++;
+        if (loseSave) {
+          loseSave = false;
+          throw new Error("Synthetic committed save with lost reply");
+        }
       }
       return { result: state.items[0], state: structuredClone(state) };
     },
@@ -269,19 +278,19 @@ test("conflicting autosave preserves the original preimage and rejected draft ac
   await mount({ ...f.ctx });
   assert.equal(document.querySelector(".ws-editor").textContent, "First competing save");
   assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
-  assert.equal(writes().length, 1);
+  assert.equal(writes().length, 2);
 
   await click("Replace saved content");
   saved.content = "<p>Second competing save</p>";
   f.snapshot().revision++;
   await tick(750);
-  assert.equal(writes()[1].payload.expected_content, "<p>First competing save</p>");
+  assert.equal(writes()[2].payload.expected_content, "<p>First competing save</p>");
   assert.equal(document.querySelector(".ws-editor").textContent, "Second competing save");
   assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
 
   await click("Replace saved content");
   await tick(750);
-  assert.equal(writes()[2].payload.expected_content, "<p>Second competing save</p>");
+  assert.equal(writes()[4].payload.expected_content, "<p>Second competing save</p>");
   assert.equal(saved.content, "<p>Older draft</p>");
   await click("Home");
   assert.equal(button("Recover draft: Draft page"), undefined);
@@ -292,11 +301,45 @@ test("two editors retain separate drafts and a save acknowledgement clears only 
   const first = new DraftRepository(shared, "local", "profile").bind("scope", "page");
   const second = new DraftRepository(shared, "local", "profile").bind("scope", "page");
   const firstDraft = first.put("First draft", "Original");
+  assert.equal(second.read(), null, "Opening the second editor cannot recover a live first draft");
+  assert.throws(() => second.discard(firstDraft.token), /open in another editor/);
   const secondDraft = second.put("Second draft", "Original");
   const newerFirst = first.put("Newer first draft", "Original", firstDraft.token);
   second.acknowledge(secondDraft.token);
   first.acknowledge(firstDraft.token);
+  assert.equal(second.read(), null);
+  first.release();
   assert.deepEqual(second.read(), newerFirst);
+});
+
+test("opening another editor during a live save leaves its draft with the original editor", async () => {
+  await act(async () => { switchConnection("local"); switchProfile("autosave-live-owner"); });
+  const f = fixture({ pending: true });
+  await mount(f.ctx);
+  await type("First view in-flight");
+  await tick(750);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const second = createRoot(container);
+  try {
+    await act(async () => second.render(h(Workspace, { ctx: { ...f.ctx } })));
+    await tick();
+    const page = [...container.querySelectorAll("button")].find(node => node.textContent === "Draft page");
+    await act(async () => page.click());
+    await tick();
+    assert.equal(container.querySelector("[contenteditable=true]").textContent, "Saved text");
+    assert.doesNotMatch(container.textContent, /Recoverable draft retained/);
+    assert.equal(document.querySelector("#app .ws-editor").textContent, "First view in-flight");
+
+    await act(async () => root.render(null));
+    await act(async () => f.release());
+    await tick();
+    await mount(f.ctx);
+    assert.ok([...document.querySelectorAll("#app button")].find(node => node.textContent === "Recover draft"));
+  } finally {
+    await act(async () => second.unmount());
+    container.remove();
+  }
 });
 
 test("a newer local edit uses the preceding acknowledged save as its preimage", async () => {
@@ -317,6 +360,30 @@ test("a newer local edit uses the preceding acknowledged save as its preimage", 
   assert.equal(f.snapshot().items[0].content, "<p>Second edit</p>");
   await click("Home");
   assert.equal(button("Recover draft: Draft page"), undefined);
+});
+
+test("a lost reply is reconciled against canonical HTML before saving the queued edit", async () => {
+  await act(async () => { switchConnection("local"); switchProfile("autosave-lost-reply"); });
+  const f = fixture({ pending: true, guardContent: true, loseSave: true });
+  await mount(f.ctx);
+  const editor = document.querySelector("[contenteditable]");
+  await act(async () => {
+    editor.innerHTML = "<p><b>First edit</b></p>";
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  await tick(750);
+  await type("Second edit");
+  await tick(750);
+  await act(async () => f.release());
+  await tick();
+  const writes = f.calls.filter(c => c.op === "update_item");
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes[0].payload.patch, writes[1].payload.patch);
+  assert.equal(writes[2].payload.expected_content, "<p><strong>First edit</strong></p>");
+  await act(async () => f.release());
+  await tick();
+  assert.equal(f.snapshot().items[0].content, "<p>Second edit</p>");
+  assert.equal(button("Replace saved content"), undefined);
 });
 
 

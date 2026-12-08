@@ -167,23 +167,37 @@ export class WorkspaceClient {
     this.queue = result.catch(() => {});
     return result;
   }
-  async savePageContent(itemId, html, baseContent) {
-    const scope = this.value?.scope_id, generation = this.scopeVersion;
-    try {
-      return await this.command("update_item", {
-        id: itemId, patch: { content: html }, expected_content: baseContent,
-      });
-    } catch (error) {
+  async savePageContent(itemId, html, baseContent, { scope, generation }) {
+    const assertSource = () => {
       this.assertScope(scope);
       if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
+    };
+    assertSource();
+    const payload = { id: itemId, patch: { content: html }, expected_content: baseContent };
+    const savedItem = state => state.items.find(item => item.id === itemId);
+    try {
+      return await this.command("update_item", payload);
+    } catch (error) {
+      assertSource();
       // A competing write may have happened between the last poll and this save.
       await this.load().catch(() => {});
-      this.assertScope(scope);
-      if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
-      const saved = this.value.items.find(item => item.id === itemId)?.content;
-      if (typeof saved === "string" && saved !== baseContent && saved !== html)
+      assertSource();
+      const item = savedItem(this.value);
+      if (typeof item?.content !== "string" || item.deleted_at || item.content === baseContent)
+        throw error;
+      if (item.content === html) return item;
+      try {
+        // With a changed preimage and the exact latest revision, the Store can
+        // only acknowledge matching canonical HTML. It cannot apply this write.
+        return await this.command("update_item", state => {
+          const latest = savedItem(state);
+          if (latest?.content !== item.content || latest.deleted_at) throw error;
+          return payload;
+        });
+      } catch {
+        assertSource();
         throw new ContentConflictError();
-      throw error;
+      }
     }
   }
   /** Interchange shares the same write queue, owner fence and response publication. */

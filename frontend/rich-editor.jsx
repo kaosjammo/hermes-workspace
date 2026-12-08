@@ -203,6 +203,22 @@ export function RichEditor({
       clearTimeout(timer.current);
     };
   }, []);
+  useEffect(() => {
+    if (!draftBuffer) return;
+    const renew = () => {
+      if (retained.current?.token) draftBuffer.renew?.();
+    };
+    const release = () => draftBuffer.release?.();
+    const heartbeat = setInterval(renew, 15_000);
+    window.addEventListener("pagehide", release);
+    window.addEventListener("pageshow", renew);
+    return () => {
+      clearInterval(heartbeat);
+      window.removeEventListener("pagehide", release);
+      window.removeEventListener("pageshow", renew);
+      release();
+    };
+  }, [draftBuffer]);
   useLayoutEffect(() => {
     if (!root.current) return;
     const clean = sanitizeHTML(item.content);
@@ -719,16 +735,22 @@ export function RichEditor({
       ),
     );
   const restoreDraft = () => {
-    root.current.innerHTML = sanitizeHTML(recovery.html);
-    baseContent.current = item.content ?? "";
-    retained.current = recovery;
+    const clean = sanitizeHTML(recovery.html);
+    const expectedContent = item.content ?? "";
+    try {
+      retained.current = draftBuffer?.put(clean, expectedContent, recovery.token) ?? null;
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    root.current.innerHTML = clean;
+    baseContent.current = expectedContent;
     recoveryRef.current = null;
     setRecovery(null);
     draft.current = editorHTML(root.current);
     editRevision.current++;
     decorate();
     history.current.reset(root.current);
-    retainDraft(draft.current);
     onText(root.current.textContent);
     setStatus("Unsaved recovered draft");
     setSaveError("");
@@ -763,7 +785,12 @@ export function RichEditor({
           Action,
           {
             onClick: () => {
-              if (recovery.token) draftBuffer?.discard(recovery.token);
+              try {
+                if (recovery.token) draftBuffer?.discard(recovery.token);
+              } catch (error) {
+                onError(error);
+                return;
+              }
               retained.current = null;
               recoveryRef.current = null;
               setRecovery(null);
