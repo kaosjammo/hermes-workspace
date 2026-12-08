@@ -9470,7 +9470,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
           await refresh();
           setError("");
         }) }, "Reload state"),
-        h2(Action, { disabled: !state, onClick: (_event, opener) => setUsernameDialog({ opener }) }, "set username"),
+        h2(Action, { disabled: !state, onClick: (_event, opener) => setUsernameDialog({ opener }) }, "Set username"),
         h2(
           Action,
           { disabled: !state, onClick: (_event, opener) => create("folder", opener) },
