@@ -62,7 +62,8 @@ export function RichEditor({
   onComment = () => {},
   registerFocus = () => {},
 }) {
-  const locked = authorityLocked || interactionBlocked;
+  const [draftReady, setDraftReady] = useState(!draftBuffer);
+  const locked = authorityLocked || interactionBlocked || !draftReady;
   const root = useRef(null),
     timer = useRef(null),
     draft = useRef(null),
@@ -72,7 +73,7 @@ export function RichEditor({
   latest.current = {
     item,
     locked: authorityLocked,
-    interactionBlocked,
+    interactionBlocked: interactionBlocked || !draftReady,
     onSave,
     onText,
     onError,
@@ -206,6 +207,16 @@ export function RichEditor({
   }, []);
   useEffect(() => {
     if (!draftBuffer) return;
+    let current = true;
+    const ready = () => { if (current) setDraftReady(true); };
+    const failed = error => { if (current) { latest.current.onError(error); ready(); } };
+    try {
+      const pending = draftBuffer.prepare?.();
+      if (pending) pending.then(ready, failed);
+      else ready();
+    } catch (error) {
+      failed(error);
+    }
     const renew = () => {
       if (retained.current?.token) {
         try { draftBuffer.renew?.(); } catch {}
@@ -216,6 +227,7 @@ export function RichEditor({
     window.addEventListener("pagehide", release);
     window.addEventListener("pageshow", renew);
     return () => {
+      current = false;
       clearInterval(heartbeat);
       window.removeEventListener("pagehide", release);
       window.removeEventListener("pageshow", renew);
@@ -741,7 +753,9 @@ export function RichEditor({
     const clean = sanitizeHTML(recovery.html);
     const expectedContent = item.content ?? "";
     try {
-      retained.current = await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null;
+      retained.current = recovery.token
+        ? await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null
+        : null;
     } catch (error) {
       onError(error);
       return;

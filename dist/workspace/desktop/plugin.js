@@ -1610,27 +1610,36 @@ var DraftRepository = class {
   contentPrefix(scopeId) {
     return `hermes.workspace.document-draft.v2:${JSON.stringify([this.connectionId, this.profile, scopeId])}:`;
   }
+  sdkOwners(prefix) {
+    const owners = this.storage.get(`${prefix}sdk-directory`, []);
+    return Array.isArray(owners) ? owners.filter((owner) => typeof owner === "string") : [];
+  }
   listContent(scopeId) {
     const prefix = this.contentPrefix(scopeId);
+    const sdk2 = this.sdkOwners(prefix).flatMap((owner) => {
+      const entry = this.storage.get(prefix + owner, null);
+      return entry?.version === 2 && entry.owner === owner ? [entry] : [];
+    });
     let local;
     try {
       local = window.localStorage;
     } catch {
-      return [];
+      return sdk2;
     }
-    return Object.keys(local).filter((key) => key.startsWith(prefix)).flatMap((key) => {
+    return [...sdk2, ...Object.keys(local).filter((key) => key.startsWith(prefix)).flatMap((key) => {
       try {
         const entry = JSON.parse(local.getItem(key));
         return entry?.version === 2 && typeof entry.item_id === "string" && typeof entry.token === "string" && typeof entry.html === "string" && key === prefix + entry.owner ? [entry] : [];
       } catch {
         return [];
       }
-    });
+    })];
   }
   available(scopeId, entry, owner) {
     if (entry.version !== 2 || entry.owner === owner) return true;
     const slot = this.contentPrefix(scopeId) + entry.owner;
-    return !liveEditors.has(slot) && !(Number(window.localStorage.getItem(`${slot}:active`)) > Date.now());
+    const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:active`, 0) : Number(window.localStorage.getItem(`${slot}:active`));
+    return !liveEditors.has(slot) && !(lease > Date.now());
   }
   recoverable(scopeId, field) {
     const legacy = this.listLegacy(scopeId, field);
@@ -1644,13 +1653,36 @@ var DraftRepository = class {
   bindContent(scopeId, itemId) {
     const prefix = this.contentPrefix(scopeId), owner = crypto.randomUUID(), slot = prefix + owner;
     const entries = () => [...this.listLegacy(scopeId, "content"), ...this.listContent(scopeId)].filter((entry) => entry.item_id === itemId);
+    const registerSdkOwner = () => {
+      const owners = this.sdkOwners(prefix);
+      if (!owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, [...owners, owner]);
+      if (!this.sdkOwners(prefix).includes(owner)) throw new Error("Draft recovery could not be retained.");
+    };
+    const prepare = () => {
+      try {
+        const browserStorage = window.localStorage;
+        browserStorage.setItem(`${slot}:probe`, "1");
+        browserStorage.removeItem(`${slot}:probe`);
+        return;
+      } catch {
+        if (!window.navigator.locks) return registerSdkOwner();
+        return window.navigator.locks.request(`${prefix}sdk-directory`, registerSdkOwner).catch(registerSdkOwner);
+      }
+    };
     const renew = () => {
       activate();
-      window.localStorage.setItem(`${slot}:active`, String(Date.now() + draftLeaseMs));
+      const expires = Date.now() + draftLeaseMs;
+      try {
+        window.localStorage.setItem(`${slot}:active`, String(expires));
+      } catch {
+      }
+      if (this.storage.get(slot, null)) this.storage.set(`${slot}:active`, expires);
     };
     let deactivate, lockVerified = false;
     const markLock = (verified) => {
       lockVerified = verified;
+      const sdkEntry = this.storage.get(slot, null);
+      if (sdkEntry) this.storage.set(slot, { ...sdkEntry, lock_verified: verified });
       try {
         const local = window.localStorage;
         const entry = JSON.parse(local.getItem(slot));
@@ -1676,6 +1708,7 @@ var DraftRepository = class {
           window.localStorage.removeItem(`${slot}:active`);
         } catch {
         }
+        if (this.storage.get(slot, null)) this.storage.remove?.(`${slot}:active`);
       };
       const releaseThisActivation = deactivate;
       void window.navigator.locks?.request(slot, () => {
@@ -1686,7 +1719,8 @@ var DraftRepository = class {
       });
     };
     const remove = (entry) => {
-      if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
+      if (entry.storage_kind === "sdk") this.storage.remove(prefix + entry.owner);
+      else if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
       else this.storage.set(
         this.key(scopeId),
         this.listLegacy(scopeId, "content").filter((old) => old.token !== entry.token)
@@ -1724,10 +1758,21 @@ var DraftRepository = class {
         token: crypto.randomUUID(),
         updated_at: (/* @__PURE__ */ new Date()).toISOString()
       };
-      window.localStorage.setItem(slot, JSON.stringify(entry));
-      if (JSON.parse(window.localStorage.getItem(slot))?.token !== entry.token)
+      try {
+        window.localStorage.setItem(slot, JSON.stringify(entry));
+        if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
+          if (this.storage.get(slot, null)) this.storage.remove(slot);
+          return entry;
+        }
+      } catch {
+      }
+      registerSdkOwner();
+      const fallback = { ...entry, storage_kind: "sdk" };
+      this.storage.set(`${slot}:active`, Date.now() + draftLeaseMs);
+      this.storage.set(slot, fallback);
+      if (this.storage.get(slot, null)?.token !== entry.token)
         throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
-      return entry;
+      return fallback;
     };
     return {
       read: () => {
@@ -1737,7 +1782,7 @@ var DraftRepository = class {
           return this.listLegacy(scopeId, "content").findLast((entry) => entry.item_id === itemId) ?? null;
         }
       },
-      activate,
+      prepare,
       put,
       renew,
       release: () => deactivate?.(),
@@ -1759,6 +1804,8 @@ var DraftRepository = class {
       acknowledge: (token) => {
         const legacy = this.listLegacy(scopeId, "content").find((entry) => entry.item_id === itemId && entry.token === token);
         if (legacy) return remove(legacy);
+        const sdk2 = this.storage.get(slot, null);
+        if (sdk2?.token === token) return remove(sdk2);
         if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
           window.localStorage.removeItem(slot);
       },
@@ -4528,12 +4575,13 @@ function RichEditor({
   registerFocus = () => {
   }
 }) {
-  const locked = authorityLocked || interactionBlocked;
+  const [draftReady, setDraftReady] = useState10(!draftBuffer);
+  const locked = authorityLocked || interactionBlocked || !draftReady;
   const root = useRef9(null), timer = useRef9(null), draft = useRef9(null), baseContent = useRef9(item.content ?? ""), saving = useRef9(Promise.resolve()), latest = useRef9({ item, locked, onSave, onText, onError });
   latest.current = {
     item,
     locked: authorityLocked,
-    interactionBlocked,
+    interactionBlocked: interactionBlocked || !draftReady,
     onSave,
     onText,
     onError
@@ -4652,6 +4700,23 @@ function RichEditor({
   }, []);
   useEffect3(() => {
     if (!draftBuffer) return;
+    let current = true;
+    const ready = () => {
+      if (current) setDraftReady(true);
+    };
+    const failed = (error) => {
+      if (current) {
+        latest.current.onError(error);
+        ready();
+      }
+    };
+    try {
+      const pending = draftBuffer.prepare?.();
+      if (pending) pending.then(ready, failed);
+      else ready();
+    } catch (error) {
+      failed(error);
+    }
     const renew = () => {
       if (retained.current?.token) {
         try {
@@ -4665,6 +4730,7 @@ function RichEditor({
     window.addEventListener("pagehide", release);
     window.addEventListener("pageshow", renew);
     return () => {
+      current = false;
       clearInterval(heartbeat);
       window.removeEventListener("pagehide", release);
       window.removeEventListener("pageshow", renew);
@@ -5109,7 +5175,7 @@ function RichEditor({
     const clean = sanitizeHTML(recovery.html);
     const expectedContent = item.content ?? "";
     try {
-      retained.current = await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null;
+      retained.current = recovery.token ? await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null : null;
     } catch (error) {
       onError(error);
       return;

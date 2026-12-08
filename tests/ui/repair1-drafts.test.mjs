@@ -348,20 +348,48 @@ test("legacy SDK drafts can be recovered and discarded when browser storage is d
     item_id: "page", html: "<p>Draft</p>", base_html: "<p>Original</p>", token: "legacy-token" };
   sdk.set(key, [entry]);
   const editor = repository.bind("scope", "page");
+  const peer = repository.bind("scope", "page");
   const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
   Object.defineProperty(window, "localStorage", { configurable: true,
     get() { throw new window.DOMException("Storage denied", "SecurityError"); } });
   try {
     assert.deepEqual(editor.read(), entry);
-    assert.deepEqual(await editor.recover(entry.token, entry.html, entry.base_html), entry);
-    assert.deepEqual(editor.read(), entry);
-    editor.acknowledge(entry.token);
+    const recovered = await editor.recover(entry.token, entry.html, entry.base_html);
+    assert.equal(recovered.html, entry.html);
+    assert.equal(recovered.storage_kind, "sdk");
+    assert.equal(peer.read(), null);
+    await assert.rejects(peer.discard(recovered.token), /open in another editor/);
+    editor.acknowledge(recovered.token);
     assert.equal(editor.read(), null);
     sdk.set(key, [entry]);
     await editor.discard(entry.token);
     assert.equal(editor.read(), null);
   } finally {
     editor.release();
+    peer.release();
+    Object.defineProperty(window, "localStorage", previous);
+  }
+});
+
+test("new SDK fallback drafts survive reload and remain independent of another editor", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "sdk-fallback");
+  const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", { configurable: true,
+    get() { throw new window.DOMException("Storage denied", "SecurityError"); } });
+  const first = repository.bind("scope", "page"), second = repository.bind("scope", "page");
+  try {
+    await first.prepare();
+    await second.prepare();
+    const firstDraft = first.put("First draft", "Original");
+    const secondDraft = second.put("Second draft", "Original");
+    assert.deepEqual(second.read(), secondDraft);
+    second.acknowledge(secondDraft.token);
+    first.release();
+    assert.deepEqual(second.read(), firstDraft);
+  } finally {
+    first.release();
+    second.release();
     Object.defineProperty(window, "localStorage", previous);
   }
 });
