@@ -5877,6 +5877,7 @@ var databaseGridStyles = `
 `;
 
 // frontend/database.mjs
+var compareText = (a, b) => String(a ?? "").localeCompare(String(b ?? ""), void 0, { numeric: true });
 function tableRows(records, columns, { sort = "", direction = "asc", filter = "" } = {}) {
   const needle = filter.toLocaleLowerCase();
   const result = records.filter(
@@ -5889,10 +5890,18 @@ function tableRows(records, columns, { sort = "", direction = "asc", filter = ""
     result.sort((a, b) => {
       const av = sort === "title" ? a.title : a.properties?.[sort];
       const bv = sort === "title" ? b.title : b.properties?.[sort];
-      const comparison = column?.type === "number" ? Number(av ?? 0) - Number(bv ?? 0) : String(av ?? "").localeCompare(String(bv ?? ""), void 0, {
-        numeric: true
-      });
-      return comparison * (direction === "desc" ? -1 : 1);
+      const order = direction === "desc" ? -1 : 1;
+      if (column?.type === "formula") {
+        const aNumber = Number.isFinite(av);
+        const bNumber = Number.isFinite(bv);
+        const aUnavailable = av == null || typeof av === "number" && !aNumber || Boolean(a.formula_errors?.[sort]);
+        const bUnavailable = bv == null || typeof bv === "number" && !bNumber || Boolean(b.formula_errors?.[sort]);
+        if (aUnavailable || bUnavailable) return Number(aUnavailable) - Number(bUnavailable);
+        if (aNumber !== bNumber) return aNumber ? -1 : 1;
+        return order * (aNumber ? av - bv : compareText(av, bv));
+      }
+      const comparison = column?.type === "number" ? Number(av ?? 0) - Number(bv ?? 0) : compareText(av, bv);
+      return order * comparison;
     });
   return result;
 }
