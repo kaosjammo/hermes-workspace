@@ -5877,22 +5877,35 @@ var databaseGridStyles = `
 `;
 
 // frontend/database.mjs
-function tableRows(records, columns, { sort = "", direction = "asc", filter = "" } = {}) {
+var compareText = (a, b) => String(a ?? "").localeCompare(String(b ?? ""), void 0, { numeric: true });
+function formulaError(record, columnId) {
+  const errors = record.formula_errors;
+  return errors && Object.hasOwn(errors, columnId) ? errors[columnId] : void 0;
+}
+function tableRows(records, columns, { sort = "", sortByTitle = sort === "title", direction = "asc", filter = "" } = {}) {
   const needle = filter.toLocaleLowerCase();
   const result = records.filter(
     (r) => [r.title, ...Object.values(r.properties ?? {})].some(
       (v) => String(v ?? "").toLocaleLowerCase().includes(needle)
     )
   );
-  const column = columns.find((c) => c.id === sort);
-  if (sort)
+  const column = sortByTitle ? void 0 : columns.find((c) => c.id === sort);
+  if (sort || sortByTitle)
     result.sort((a, b) => {
-      const av = sort === "title" ? a.title : a.properties?.[sort];
-      const bv = sort === "title" ? b.title : b.properties?.[sort];
-      const comparison = column?.type === "number" ? Number(av ?? 0) - Number(bv ?? 0) : String(av ?? "").localeCompare(String(bv ?? ""), void 0, {
-        numeric: true
-      });
-      return comparison * (direction === "desc" ? -1 : 1);
+      const av = sortByTitle ? a.title : a.properties?.[sort];
+      const bv = sortByTitle ? b.title : b.properties?.[sort];
+      const order = direction === "desc" ? -1 : 1;
+      if (column?.type === "formula") {
+        const aNumber = Number.isFinite(av);
+        const bNumber = Number.isFinite(bv);
+        const aUnavailable = av == null || typeof av === "number" && !aNumber || Boolean(formulaError(a, sort));
+        const bUnavailable = bv == null || typeof bv === "number" && !bNumber || Boolean(formulaError(b, sort));
+        if (aUnavailable || bUnavailable) return Number(aUnavailable) - Number(bUnavailable);
+        if (aNumber !== bNumber) return aNumber ? -1 : 1;
+        return order * (aNumber ? av - bv : compareText(av, bv));
+      }
+      const comparison = column?.type === "number" ? Number(av ?? 0) - Number(bv ?? 0) : compareText(av, bv);
+      return order * comparison;
     });
   return result;
 }
@@ -5935,7 +5948,7 @@ function propertyPatch(state, id, columnId, value) {
 }
 
 // frontend/tables.jsx
-function Property({ column, value, onChange, state, disabled: authorityDisabled, interactionBlocked = false, buffer, registerFlush, formulaError, onSettled, compact = false }) {
+function Property({ column, value, onChange, state, disabled: authorityDisabled, interactionBlocked = false, buffer, registerFlush, formulaError: formulaError2, onSettled, compact = false }) {
   const disabled = authorityDisabled || interactionBlocked;
   const initial = useRef10(buffer?.read() ?? null), recovery = useRef10(Boolean(initial.current));
   const scalar = ["text", "number", "date"].includes(column.type);
@@ -6030,8 +6043,8 @@ function Property({ column, value, onChange, state, disabled: authorityDisabled,
   if (column.type === "formula") return h2(
     "div",
     { className: "ws-formula-value" },
-    h2("output", { "aria-label": column.name, "aria-invalid": Boolean(formulaError), "aria-describedby": formulaError ? errorId : void 0 }, formulaError ? "Calculation failed" : String(value ?? "\u2014")),
-    formulaError && h2("span", { id: errorId, className: "ws-field-error", role: "alert" }, errorMessage(formulaError))
+    h2("output", { "aria-label": column.name, "aria-invalid": Boolean(formulaError2), "aria-describedby": formulaError2 ? errorId : void 0 }, formulaError2 ? "Calculation failed" : String(value ?? "\u2014")),
+    formulaError2 && h2("span", { id: errorId, className: "ws-field-error", role: "alert" }, errorMessage(formulaError2))
   );
   const accessibility = { "aria-invalid": Boolean(error), "aria-describedby": status || error ? errorId : void 0 };
   let control;
@@ -6174,7 +6187,7 @@ function RecordProperties({
           key: column.id,
           buffer: propertyBuffer?.(item.id, column.id),
           registerFlush: (fn) => registerPropertyFlush?.(`${item.id}:${column.id}`, fn),
-          formulaError: item.formula_errors?.[column.id],
+          formulaError: formulaError(item, column.id),
           onSettled: settled,
           column,
           value: item.properties?.[column.id],
@@ -6537,10 +6550,12 @@ function Database({ item, state, command, onOpen, onError, locked, confirm, prop
   }), [registerCreationFlush, item.id]);
   const [, advanceDrafts] = useState11(0), settled = useCallback2(() => advanceDrafts((v) => v + 1), []);
   const columns = item.columns ?? [], records = state.items.filter((i) => i.kind === "record" && !i.deleted_at && i.database_id === item.id);
-  const rows = tableRows(records, columns, { sort, direction, filter }), selectColumns = columns.filter((c) => c.type === "select");
+  const sortByTitle = sort === "title";
+  const sortColumn = sort.startsWith("property:") ? sort.slice("property:".length) : "";
+  const rows = tableRows(records, columns, { sort: sortColumn, sortByTitle, direction, filter }), selectColumns = columns.filter((c) => c.type === "select");
   const groupColumn = selectColumns.find((c) => c.id === group) ?? selectColumns[0];
   const activeRecord = records.find((record) => record.id === activeRecordId);
-  const sortLabel = sort === "title" ? "Record title" : columns.find((column) => column.id === sort)?.name;
+  const sortLabel = sortByTitle ? "Record title" : columns.find((column) => column.id === sortColumn)?.name;
   const schemaLocked = locked || records.some((record) => Boolean(activeRun(state, record.id)));
   const write = (record, column, value) => command("update_item", (current) => propertyPatch(current, record.id, column.id, value));
   const cancelRecord = () => {
@@ -6678,7 +6693,7 @@ function Database({ item, state, command, onOpen, onError, locked, confirm, prop
           returnFocusOnEscape: true,
           trigger: h2(Action, { variant: "ghost", "aria-label": sort ? `Sort: ${sortLabel}, ${direction === "asc" ? "ascending" : "descending"}` : "Sort" }, h2(Codicon, { name: sort ? direction === "asc" ? "arrow-up" : "arrow-down" : "sort-precedence", "aria-hidden": true }), h2("span", { className: "ws-db-sort-label" }, sort ? sortLabel : "Sort"))
         },
-        h2(Choice, { label: "Sort", value: sort, options: [["", "No sorting"], ["title", "Record title"], ...columns.map((c) => [c.id, c.name])], onChange: setSort }),
+        h2(Choice, { label: "Sort", value: sort, options: [["", "No sorting"], ["title", "Record title"], ...columns.map((c) => [`property:${c.id}`, c.name])], onChange: setSort }),
         h2(Choice, { label: "Direction", value: direction, options: [["asc", "Ascending"], ["desc", "Descending"]], onChange: setDirection })
       )
     ),
@@ -6738,10 +6753,10 @@ function Database({ item, state, command, onOpen, onError, locked, confirm, prop
         h2("thead", null, h2(
           "tr",
           null,
-          h2("th", { scope: "col", "aria-sort": sort === "title" ? direction === "asc" ? "ascending" : "descending" : void 0 }, h2("span", { className: "ws-db-column-name" }, h2(Codicon, { name: "symbol-string", "aria-hidden": true }), "Record")),
+          h2("th", { scope: "col", "aria-sort": sortByTitle ? direction === "asc" ? "ascending" : "descending" : void 0 }, h2("span", { className: "ws-db-column-name" }, h2(Codicon, { name: "symbol-string", "aria-hidden": true }), "Record")),
           columns.map((column) => h2(
             "th",
-            { key: column.id, scope: "col", "aria-sort": sort === column.id ? direction === "asc" ? "ascending" : "descending" : void 0 },
+            { key: column.id, scope: "col", "aria-sort": sortColumn === column.id ? direction === "asc" ? "ascending" : "descending" : void 0 },
             h2(
               "div",
               { className: "ws-db-column-heading" },
@@ -6782,7 +6797,7 @@ function Database({ item, state, command, onOpen, onError, locked, confirm, prop
               key: `${record.id}:${column.id}`,
               buffer: propertyBuffer?.(record.id, column.id),
               registerFlush: (fn) => registerPropertyFlush?.(`${record.id}:${column.id}`, fn),
-              formulaError: record.formula_errors?.[column.id],
+              formulaError: formulaError(record, column.id),
               onSettled: settled,
               column,
               value: record.properties?.[column.id],

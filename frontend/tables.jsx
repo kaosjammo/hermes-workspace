@@ -5,6 +5,7 @@ import { databaseGridStyles } from "./database-grid-styles.mjs";
 import { itemLabel } from "./item-labels.mjs";
 import {
   tableRows,
+  formulaError,
   boardGroups,
   activeRun,
   propertyPatch,
@@ -137,7 +138,7 @@ export function RecordProperties({
           key: column.id,
           buffer: propertyBuffer?.(item.id, column.id),
           registerFlush: fn => registerPropertyFlush?.(`${item.id}:${column.id}`, fn),
-          formulaError: item.formula_errors?.[column.id],
+          formulaError: formulaError(item, column.id),
           onSettled: settled,
           column,
           value: item.properties?.[column.id],
@@ -341,10 +342,12 @@ export function Database({ item, state, command, onOpen, onError, locked, confir
 
   const [, advanceDrafts] = useState(0), settled = useCallback(() => advanceDrafts(v => v + 1), []);
   const columns = item.columns ?? [], records = state.items.filter(i => i.kind === "record" && !i.deleted_at && i.database_id === item.id);
-  const rows = tableRows(records, columns, { sort, direction, filter }), selectColumns = columns.filter(c => c.type === "select");
+  const sortByTitle = sort === "title";
+  const sortColumn = sort.startsWith("property:") ? sort.slice("property:".length) : "";
+  const rows = tableRows(records, columns, { sort: sortColumn, sortByTitle, direction, filter }), selectColumns = columns.filter(c => c.type === "select");
   const groupColumn = selectColumns.find(c => c.id === group) ?? selectColumns[0];
   const activeRecord = records.find(record => record.id === activeRecordId);
-  const sortLabel = sort === "title" ? "Record title" : columns.find(column => column.id === sort)?.name;
+  const sortLabel = sortByTitle ? "Record title" : columns.find(column => column.id === sortColumn)?.name;
   const schemaLocked = locked || records.some(record => Boolean(activeRun(state, record.id)));
   const write = (record, column, value) => command("update_item", current => propertyPatch(current, record.id, column.id, value));
   const cancelRecord = () => {
@@ -405,7 +408,7 @@ export function Database({ item, state, command, onOpen, onError, locked, confir
         } }),
       h(ContextPopover, { open: sortOpen, onOpenChange: setSortOpen, className: "ws-db-sort-popover", align: "end", returnFocusOnEscape: true,
         trigger: h(Action, { variant: "ghost", "aria-label": sort ? `Sort: ${sortLabel}, ${direction === "asc" ? "ascending" : "descending"}` : "Sort" }, h(Codicon, { name: sort ? direction === "asc" ? "arrow-up" : "arrow-down" : "sort-precedence", "aria-hidden": true }), h("span", { className: "ws-db-sort-label" }, sort ? sortLabel : "Sort")) },
-        h(Choice, { label: "Sort", value: sort, options: [["", "No sorting"], ["title", "Record title"], ...columns.map(c => [c.id, c.name])], onChange: setSort }),
+        h(Choice, { label: "Sort", value: sort, options: [["", "No sorting"], ["title", "Record title"], ...columns.map(c => [`property:${c.id}`, c.name])], onChange: setSort }),
         h(Choice, { label: "Direction", value: direction, options: [["asc", "Ascending"], ["desc", "Descending"]], onChange: setDirection })),
       ),
     h("div", { className: "ws-db-status", role: "status" },
@@ -430,8 +433,8 @@ export function Database({ item, state, command, onOpen, onError, locked, confir
       h("div", { className: "ws-table-wrap", role: "region", "aria-label": "Database table, scroll for more columns and records", tabIndex: 0 },
         h("table", { className: "ws-table" },
           h("thead", null, h("tr", null,
-            h("th", { scope: "col", "aria-sort": sort === "title" ? direction === "asc" ? "ascending" : "descending" : undefined }, h("span", { className: "ws-db-column-name" }, h(Codicon, { name: "symbol-string", "aria-hidden": true }), "Record")),
-            columns.map(column => h("th", { key: column.id, scope: "col", "aria-sort": sort === column.id ? direction === "asc" ? "ascending" : "descending" : undefined },
+            h("th", { scope: "col", "aria-sort": sortByTitle ? direction === "asc" ? "ascending" : "descending" : undefined }, h("span", { className: "ws-db-column-name" }, h(Codicon, { name: "symbol-string", "aria-hidden": true }), "Record")),
+            columns.map(column => h("th", { key: column.id, scope: "col", "aria-sort": sortColumn === column.id ? direction === "asc" ? "ascending" : "descending" : undefined },
               h("div", { className: "ws-db-column-heading" }, h("span", { className: "ws-db-column-name", title: column.name }, h(Codicon, { name: propertyIcons[column.type], "aria-hidden": true }), column.name),
                 h(ActionMenu, { label: `Column actions: ${column.name}`, triggerLabel: h(Codicon, { name: "ellipsis", "aria-hidden": true }), showChevron: false, disabled: schemaLocked,
                   triggerProps: { size: "icon-xs" } }, h(Action, { onClick: (_event, opener) => confirm({ returnFocus: opener, title: `Remove ${column.name}?`, description: "Values in this column will be removed from every record.", label: "Remove column",
@@ -442,7 +445,7 @@ export function Database({ item, state, command, onOpen, onError, locked, confir
             rows.map(record => h("tr", { key: record.id, className: activeRecordId === record.id ? "ws-db-active-row" : undefined, onFocusCapture: () => { setActiveRecordId(record.id); setCreationFocused(false); }, onPointerDownCapture: () => { setActiveRecordId(record.id); setCreationFocused(false); } },
               h("th", { scope: "row" }, h("div", { className: "ws-db-record-name" }, h(Action, { variant: "ghost", onClick: () => onOpen(record.id) }, h(Codicon, { name: "file-text", "aria-hidden": true }), record.title), rowActions(record))),
               columns.map(column => h("td", { key: column.id }, h(Property, { compact: true, key: `${record.id}:${column.id}`, buffer: propertyBuffer?.(record.id, column.id),
-                registerFlush: fn => registerPropertyFlush?.(`${record.id}:${column.id}`, fn), formulaError: record.formula_errors?.[column.id], onSettled: settled, column, value: record.properties?.[column.id], state,
+                registerFlush: fn => registerPropertyFlush?.(`${record.id}:${column.id}`, fn), formulaError: formulaError(record, column.id), onSettled: settled, column, value: record.properties?.[column.id], state,
                 disabled: locked || Boolean(activeRun(state, record.id)), onChange: value => write(record, column, value) }))),
               h("td", { className: "ws-db-property-spacer", "aria-hidden": true }))),
             h("tr", { className: "ws-db-create-row" }, h("td", { colSpan: columns.length + 2 }, creation))))),

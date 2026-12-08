@@ -5,7 +5,7 @@ import {
   StaleWorkspaceError,
 } from "../../frontend/client.mjs";
 import { locateAnchor, visibleComments } from "../../frontend/editor.mjs";
-import { tableRows, boardGroups } from "../../frontend/database.mjs";
+import { tableRows, boardGroups, formulaError } from "../../frontend/database.mjs";
 const deferred = () => {
   let resolve;
   const promise = new Promise((r) => (resolve = r));
@@ -140,6 +140,59 @@ test("typed sorting filters and board groups operate on actual records without m
   );
   assert.equal(rows[0].id, "a");
 });
+test("numeric formula results sort like number properties and keep stable ties", () => {
+  const rows = [-1, -2, -10, 0, 0.2, 1.2, 1.11, 2, 10, 1.2].map((value, i) => ({
+    id: `row-${i}`, title: "Matching row", properties: { number: value, formula: value },
+  }));
+  const columns = [{ id: "number", type: "number" }, { id: "formula", type: "formula" }];
+  const values = [-10, -2, -1, 0, 0.2, 1.11, 1.2, 1.2, 2, 10];
+  for (const direction of ["asc", "desc"]) {
+    const options = { direction, filter: "matching" };
+    const numeric = tableRows(rows, columns, { ...options, sort: "number" });
+    const computed = tableRows(rows, columns, { ...options, sort: "formula" });
+    assert.deepEqual(computed, numeric);
+    assert.deepEqual(computed.map((row) => row.properties.formula),
+      direction === "asc" ? values : [...values].reverse());
+    assert.equal(computed.filter((row) => row.properties.formula === 1.2)[0], rows[5]);
+  }
+  assert.equal(rows[0].properties.formula, -1);
+});
+
+test("mixed formula results retain text and booleans and place missing and errors last", () => {
+  const columns = [{ id: "f", type: "formula" }, { id: "text", type: "text" }];
+  const rows = [
+    { id: "empty", title: "Row", properties: { f: null, text: "Item 2" } },
+    { id: "ten-string", title: "Row", properties: { f: "10", text: "Item 10" } },
+    { id: "two", title: "Row", properties: { f: 2 } },
+    { id: "error", title: "Row", properties: { f: null }, formula_errors: { f: "division by zero" } },
+    { id: "minus", title: "Row", properties: { f: -2 } },
+    { id: "boolean", title: "Row", properties: { f: true } },
+    { id: "two-string", title: "Row", properties: { f: "2" } },
+    { id: "missing", title: "Row", properties: {} },
+  ];
+  const ids = (direction, sort = "f") => tableRows(rows, columns, { sort, direction }).map((r) => r.id);
+  assert.deepEqual(ids("asc"), ["minus", "two", "two-string", "ten-string", "boolean", "empty", "error", "missing"]);
+  assert.deepEqual(ids("desc"), ["two", "minus", "boolean", "ten-string", "two-string", "empty", "error", "missing"]);
+  assert.deepEqual(ids("desc", "text").slice(0, 2), ["ten-string", "empty"]);
+});
+
+test("formula sort distinguishes record title and ignores inherited error entries", () => {
+  const columns = [
+    { id: "constructor", type: "formula" },
+    { id: "title", type: "formula" },
+  ];
+  const rows = [
+    { id: "ten", title: "Item 2", properties: { constructor: 10, title: null }, formula_errors: { title: "Error" } },
+    { id: "two", title: "Item 10", properties: { constructor: 2, title: 2 }, formula_errors: { other: "Error" } },
+  ];
+  assert.equal(formulaError(rows[1], "constructor"), undefined);
+  assert.equal(formulaError(rows[0], "title"), "Error");
+  assert.deepEqual(tableRows(rows, columns, { sort: "constructor" }), [rows[1], rows[0]]);
+  assert.deepEqual(tableRows(rows, columns, { sort: "title", sortByTitle: false }), [rows[1], rows[0]]);
+  assert.deepEqual(tableRows(rows, columns, { sortByTitle: true }), rows);
+  assert.deepEqual(tableRows(rows, columns, { sort: "title" }), rows);
+});
+
 test("production writes require a loaded scope and forward exactly the captured scope", async () => {
   const calls = [];
   const client = new WorkspaceClient(
