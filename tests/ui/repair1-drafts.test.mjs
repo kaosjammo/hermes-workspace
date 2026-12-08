@@ -436,7 +436,10 @@ test("a reopened browser draft can be acknowledged without allocating a second c
     assert.equal(peer.read(), null);
     await assert.rejects(peer.discard(draft.token), /open in another editor/);
     const modified = recovering.put("Newer", "Original");
+    assert.notEqual(modified.token, draft.token);
     recovering.release();
+    await assert.rejects(peer.discard(draft.token), /draft changed/);
+    await assert.rejects(peer.recover(draft.token, draft.html, draft.base_html), /draft changed/);
     assert.deepEqual(peer.read(), modified);
     await peer.recover(modified.token, modified.html, modified.base_html);
     peer.acknowledge(modified.token);

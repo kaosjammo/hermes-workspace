@@ -1649,7 +1649,7 @@ var DraftRepository = class {
   }
   available(scopeId, entry, owner) {
     if (entry.version !== 2)
-      return !liveEditors.has(this.contentPrefix(scopeId) + entry.token);
+      return !liveEditors.has(`${this.contentPrefix(scopeId)}legacy:${entry.item_id}`);
     if (entry.owner === owner) return true;
     const slot = this.contentPrefix(scopeId) + entry.owner;
     const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:sdk-active`, 0) : Number(window.localStorage.getItem(`${slot}:active`));
@@ -1767,7 +1767,7 @@ var DraftRepository = class {
       const entry = entries().find((draft) => draft.token === token);
       if (!entry) throw new Error("This recovery draft changed. Reopen the page to review it.");
       if (claimedDraft?.entry.token === token) return change(entry, true);
-      const key = prefix + (entry.owner ?? entry.token);
+      const key = prefix + (entry.owner ?? `legacy:${entry.item_id}`);
       if (!this.available(scopeId, entry, owner)) throw new Error("This draft is open in another editor.");
       const apply = (canRemove = true) => {
         if (!entries().some((draft) => draft.token === token))
@@ -1803,6 +1803,7 @@ var DraftRepository = class {
           html,
           base_html: baseHtml,
           ...baseEpoch === void 0 ? {} : { base_epoch: baseEpoch },
+          token: crypto.randomUUID(),
           updated_at: (/* @__PURE__ */ new Date()).toISOString()
         };
         if (previous.version === 1) {
@@ -1870,7 +1871,7 @@ var DraftRepository = class {
             if (entry) return canRemove ? entry : { ...entry, token: void 0 };
             throw error;
           }
-          if (entry && entry.owner !== owner && retained.token !== entry.token && canRemove) remove(entry);
+          if (entry && canRemove && entry.owner !== owner && claimedDraft?.entry.token !== retained.token && retained.token !== entry.token) remove(entry);
           return retained;
         });
       },
