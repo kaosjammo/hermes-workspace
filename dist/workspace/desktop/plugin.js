@@ -1589,7 +1589,6 @@ function PageTitle({ item, locked: authorityLocked, interactionBlocked = false, 
 // frontend/drafts.mjs
 var draftLeaseMs = 12e4;
 var liveEditors = /* @__PURE__ */ new Set();
-var releasedEditors = /* @__PURE__ */ new Set();
 var pendingAcknowledgements = /* @__PURE__ */ new Map();
 function retryAcknowledgements(prefix) {
   for (const [key, clean] of pendingAcknowledgements) {
@@ -1652,8 +1651,10 @@ var DraftRepository = class {
       return !liveEditors.has(`${this.contentPrefix(scopeId)}legacy:${entry.item_id}`);
     if (entry.owner === owner) return true;
     const slot = this.contentPrefix(scopeId) + entry.owner;
-    const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:sdk-active`, 0) : Number(window.localStorage.getItem(`${slot}:active`));
-    return !liveEditors.has(slot) && !(lease > Date.now());
+    return !liveEditors.has(slot) && !(Number(this.lease(slot, entry)) > Date.now());
+  }
+  lease(slot, entry) {
+    return entry.storage_kind === "sdk" ? this.storage.get(`${slot}:sdk-active`, null) : window.localStorage.getItem(`${slot}:active`);
   }
   recoverable(scopeId, field) {
     const legacy = this.listLegacy(scopeId, field);
@@ -1678,15 +1679,13 @@ var DraftRepository = class {
       if (!owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, [...owners, owner]);
       if (!this.sdkOwners(prefix).includes(owner)) throw new Error("Draft recovery could not be retained.");
     };
+    const directoryOperation = (action) => window.navigator.locks ? window.navigator.locks.request(`${prefix}sdk-directory`, action) : action();
     const prepare = () => {
       try {
-        const browserStorage = window.localStorage;
-        browserStorage.setItem(`${slot}:probe`, "1");
-        browserStorage.removeItem(`${slot}:probe`);
-        return;
+        const registration = directoryOperation(registerSdkOwner);
+        return registration?.catch(() => {
+        });
       } catch {
-        if (!window.navigator.locks) return registerSdkOwner();
-        return window.navigator.locks.request(`${prefix}sdk-directory`, registerSdkOwner).catch(registerSdkOwner);
       }
     };
     const renew = () => {
@@ -1720,7 +1719,6 @@ var DraftRepository = class {
     const activate = () => {
       if (deactivate) return;
       liveEditors.add(slot);
-      releasedEditors.delete(slot);
       markLock(false);
       let release;
       const active = new Promise((resolve) => {
@@ -1730,12 +1728,15 @@ var DraftRepository = class {
         release();
         liveEditors.delete(slot);
         deactivate = void 0;
-        if (!window.navigator.locks) releasedEditors.add(slot);
         try {
-          window.localStorage.removeItem(`${slot}:active`);
+          if (window.localStorage.getItem(slot)) window.localStorage.setItem(`${slot}:active`, "0");
+          else window.localStorage.removeItem(`${slot}:active`);
         } catch {
         }
-        if (this.storage.get(sdkSlot, null)) this.storage.remove?.(sdkLease);
+        try {
+          if (this.storage.get(sdkSlot, null)) this.storage.set(sdkLease, 0);
+        } catch {
+        }
       };
       const releaseThisActivation = deactivate;
       void window.navigator.locks?.request(slot, () => {
@@ -1780,15 +1781,21 @@ var DraftRepository = class {
         claimedDraft = { entry: entry2, key, done };
       });
       if (!window.navigator.locks) {
-        const result = apply(entry.version !== 2 || releasedEditors.has(key));
-        if (result?.token === token) void hold(result);
-        return result;
+        const lease = entry.version === 2 ? this.lease(key, entry) : null;
+        liveEditors.add(key);
+        try {
+          const result = await apply(entry.version !== 2 || lease === 0 || lease === "0");
+          if (result?.token === token) void hold(result);
+          return result;
+        } finally {
+          if (claimedDraft?.key !== key) liveEditors.delete(key);
+        }
       }
       if (entry.version === 2 && !entry.lock_verified) return apply(false);
       return new Promise((resolve, reject) => {
-        window.navigator.locks.request(key, { ifAvailable: true }, (lock) => {
+        window.navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
           if (!lock) throw new Error("This draft is open in another editor.");
-          const result = apply();
+          const result = await apply();
           resolve(result);
           if (result?.token === token) return hold(result);
         }).catch(reject);
@@ -1806,17 +1813,20 @@ var DraftRepository = class {
           token: crypto.randomUUID(),
           updated_at: (/* @__PURE__ */ new Date()).toISOString()
         };
-        if (previous.version === 1) {
-          this.storage.set(this.key(scopeId), this.listLegacy(scopeId, "content").map((old) => old.token === previous.token ? entry2 : old));
-        } else if (previous.storage_kind === "sdk") {
-          this.storage.set(`${prefix}${previous.owner}:sdk-record`, entry2);
-        } else {
-          window.localStorage.setItem(prefix + previous.owner, JSON.stringify(entry2));
+        try {
+          if (previous.version === 1) {
+            this.storage.set(this.key(scopeId), this.listLegacy(scopeId, "content").map((old) => old.token === previous.token ? entry2 : old));
+          } else if (previous.storage_kind === "sdk") {
+            this.storage.set(`${prefix}${previous.owner}:sdk-record`, entry2);
+          } else {
+            window.localStorage.setItem(prefix + previous.owner, JSON.stringify(entry2));
+          }
+          if (entries().find((candidate) => candidate.token === entry2.token)?.html === html) {
+            claimedDraft.entry = entry2;
+            return entry2;
+          }
+        } catch {
         }
-        if (entries().find((candidate) => candidate.token === entry2.token)?.html !== html)
-          throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
-        claimedDraft.entry = entry2;
-        return entry2;
       }
       const entry = {
         version: 2,
@@ -1833,17 +1843,48 @@ var DraftRepository = class {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
           if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
+          if (claimedDraft) acknowledge(claimedDraft.entry.token);
           return entry;
         }
       } catch {
       }
-      registerSdkOwner();
-      const fallback = { ...entry, storage_kind: "sdk" };
-      this.storage.set(sdkLease, Date.now() + draftLeaseMs);
-      this.storage.set(sdkSlot, fallback);
-      if (this.storage.get(sdkSlot, null)?.token !== entry.token)
-        throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
-      return fallback;
+      const writeFallback = () => {
+        const fallback = { ...entry, storage_kind: "sdk" };
+        this.storage.set(sdkLease, Date.now() + draftLeaseMs);
+        this.storage.set(sdkSlot, fallback);
+        if (this.storage.get(sdkSlot, null)?.token !== entry.token)
+          throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
+        if (claimedDraft) acknowledge(claimedDraft.entry.token);
+        return fallback;
+      };
+      if (this.sdkOwners(prefix).includes(owner)) return writeFallback();
+      return directoryOperation(() => {
+        registerSdkOwner();
+        return writeFallback();
+      });
+    };
+    const acknowledge = (token) => {
+      if (!token) return;
+      const adopted = claimedDraft?.entry.token === token ? claimedDraft.entry : null;
+      const matches = (entry) => entry?.token === token && (!adopted || entry.updated_at === adopted.updated_at && entry.html === adopted.html && entry.base_html === adopted.base_html);
+      const clean = () => {
+        if (adopted?.version === 1) {
+          if (this.listLegacy(scopeId, "content").some(matches)) remove(adopted);
+          return;
+        }
+        const browserKey = adopted ? prefix + adopted.owner : slot;
+        const sdk2 = this.storage.get(`${browserKey}:sdk-record`, null);
+        if (matches(sdk2)) return remove(sdk2);
+        if (matches(JSON.parse(window.localStorage.getItem(browserKey))))
+          window.localStorage.removeItem(browserKey);
+      };
+      try {
+        clean();
+      } catch {
+        pendingAcknowledgements.set(prefix + token, clean);
+      } finally {
+        if (adopted) releaseClaim();
+      }
     };
     return {
       read: () => {
@@ -1859,14 +1900,24 @@ var DraftRepository = class {
       release: () => {
         releaseClaim();
         deactivate?.();
+        const removeReservation = () => {
+          if (this.storage.get(sdkSlot, null)) return;
+          const owners = this.sdkOwners(prefix);
+          if (owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, owners.filter((id) => id !== owner));
+        };
+        try {
+          void directoryOperation(removeReservation)?.catch(() => {
+          });
+        } catch {
+        }
       },
       recover: (token, html, baseHtml, baseEpoch) => {
         activate();
-        return withDraft(token, (entry, canRemove) => {
+        return withDraft(token, async (entry, canRemove) => {
           if (!deactivate) throw new Error("Reopen the page to recover this draft.");
           let retained;
           try {
-            retained = put(html, baseHtml, baseEpoch);
+            retained = await put(html, baseHtml, baseEpoch);
           } catch (error) {
             if (entry) return canRemove ? entry : { ...entry, token: void 0 };
             throw error;
@@ -1875,29 +1926,7 @@ var DraftRepository = class {
           return retained;
         });
       },
-      acknowledge: (token) => {
-        if (!token) return;
-        const adopted = claimedDraft?.entry.token === token ? claimedDraft.entry : null;
-        const matches = (entry) => entry?.token === token && (!adopted || entry.updated_at === adopted.updated_at && entry.html === adopted.html && entry.base_html === adopted.base_html);
-        const clean = () => {
-          if (adopted?.version === 1) {
-            if (this.listLegacy(scopeId, "content").some(matches)) remove(adopted);
-            return;
-          }
-          const browserKey = adopted ? prefix + adopted.owner : slot;
-          const sdk2 = this.storage.get(`${browserKey}:sdk-record`, null);
-          if (matches(sdk2)) return remove(sdk2);
-          if (matches(JSON.parse(window.localStorage.getItem(browserKey))))
-            window.localStorage.removeItem(browserKey);
-        };
-        try {
-          clean();
-        } catch {
-          pendingAcknowledgements.set(prefix + token, clean);
-        } finally {
-          if (adopted) releaseClaim();
-        }
-      },
+      acknowledge,
       discard: (token) => withDraft(token, (entry, canRemove) => {
         if (entry && !canRemove) throw new Error("Discard this draft from the original editor.");
         if (entry) remove(entry);
@@ -4677,6 +4706,7 @@ function RichEditor({
     onError
   };
   const mounted = useRef9(true), retained = useRef9(null);
+  const draftWrite = useRef9(null);
   const pendingSave = useRef9(0), editRevision = useRef9(0);
   const uploading = useRef9(null), [imageBusy, setImageBusy] = useState10(false);
   const history = useRef9(new EditorHistory());
@@ -4699,12 +4729,29 @@ function RichEditor({
     );
   };
   const retainDraft = (html) => {
-    try {
-      retained.current = draftBuffer?.put(html, baseContent.current, datasetEpoch) ?? null;
+    const base = baseContent.current;
+    const remember2 = (entry) => {
+      retained.current = entry ?? null;
       return retained.current;
-    } catch (error) {
+    };
+    const failed = (error) => {
       latest.current.onError(error);
       return retained.current?.html === html ? retained.current : null;
+    };
+    const write = () => {
+      const result = draftBuffer?.put(html, base, datasetEpoch);
+      return result?.then ? result.then(remember2) : remember2(result);
+    };
+    try {
+      const result = draftWrite.current ? draftWrite.current.then(write) : write();
+      if (!result?.then) return result;
+      const pending = result.catch(failed).finally(() => {
+        if (draftWrite.current === pending) draftWrite.current = null;
+      });
+      draftWrite.current = pending;
+      return pending;
+    } catch (error) {
+      return failed(error);
     }
   };
   const flushContent = () => {
@@ -4739,20 +4786,22 @@ function RichEditor({
           retained.current = null;
           if (mounted.current) setStatus("Saved");
         } else if (retained.current && mounted.current) {
-          retainDraft(retained.current.html);
+          return retainDraft(retained.current.html);
         }
       },
-      (error) => {
+      async (error) => {
         if (revision === editRevision.current) {
           if (mounted.current) {
             setStatus("Not saved");
             setSaveError(errorMessage(error));
           }
           if (error instanceof ContentConflictError && mounted.current) {
-            const conflict = retainDraft(html) ?? { html, base_html: baseContent.current };
-            draft.current = null;
-            recoveryRef.current = conflict;
-            setRecovery(conflict);
+            const conflict = await retainDraft(html) ?? { html, base_html: baseContent.current };
+            if (mounted.current && revision === editRevision.current) {
+              draft.current = null;
+              recoveryRef.current = conflict;
+              setRecovery(conflict);
+            }
           } else if (draft.current === null) {
             draft.current = html;
           }
@@ -4774,6 +4823,7 @@ function RichEditor({
   };
   const flush = async () => {
     if (uploading.current) await uploading.current;
+    while (draftWrite.current) await draftWrite.current;
     return flushContent();
   };
   useEffect3(() => registerFlush(flush), [registerFlush, recovery]);

@@ -80,6 +80,7 @@ export function RichEditor({
   };
   const mounted = useRef(true),
     retained = useRef(null);
+  const draftWrite = useRef(null);
   const pendingSave = useRef(0),
     editRevision = useRef(0);
   const uploading = useRef(null),
@@ -114,12 +115,26 @@ export function RichEditor({
     );
   };
   const retainDraft = (html) => {
-    try {
-      retained.current = draftBuffer?.put(html, baseContent.current, datasetEpoch) ?? null;
-      return retained.current;
-    } catch (error) {
+    const base = baseContent.current;
+    const remember = entry => { retained.current = entry ?? null; return retained.current; };
+    const failed = error => {
       latest.current.onError(error);
       return retained.current?.html === html ? retained.current : null;
+    };
+    const write = () => {
+      const result = draftBuffer?.put(html, base, datasetEpoch);
+      return result?.then ? result.then(remember) : remember(result);
+    };
+    try {
+      const result = draftWrite.current ? draftWrite.current.then(write) : write();
+      if (!result?.then) return result;
+      const pending = result.catch(failed).finally(() => {
+        if (draftWrite.current === pending) draftWrite.current = null;
+      });
+      draftWrite.current = pending;
+      return pending;
+    } catch (error) {
+      return failed(error);
     }
   };
   const flushContent = () => {
@@ -157,20 +172,22 @@ export function RichEditor({
             retained.current = null;
             if (mounted.current) setStatus("Saved");
           } else if (retained.current && mounted.current) {
-            retainDraft(retained.current.html);
+            return retainDraft(retained.current.html);
           }
         },
-        (error) => {
+        async (error) => {
           if (revision === editRevision.current) {
             if (mounted.current) {
               setStatus("Not saved");
               setSaveError(errorMessage(error));
             }
             if (error instanceof ContentConflictError && mounted.current) {
-              const conflict = retainDraft(html) ?? { html, base_html: baseContent.current };
-              draft.current = null;
-              recoveryRef.current = conflict;
-              setRecovery(conflict);
+              const conflict = await retainDraft(html) ?? { html, base_html: baseContent.current };
+              if (mounted.current && revision === editRevision.current) {
+                draft.current = null;
+                recoveryRef.current = conflict;
+                setRecovery(conflict);
+              }
             } else if (draft.current === null) {
               draft.current = html;
             }
@@ -191,6 +208,7 @@ export function RichEditor({
   };
   const flush = async () => {
     if (uploading.current) await uploading.current;
+    while (draftWrite.current) await draftWrite.current;
     return flushContent();
   };
   useEffect(() => registerFlush(flush), [registerFlush, recovery]);

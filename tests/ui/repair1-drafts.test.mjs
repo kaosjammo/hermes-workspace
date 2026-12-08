@@ -394,6 +394,40 @@ test("new SDK fallback drafts survive reload and remain independent of another e
   }
 });
 
+test("late fallback writes register each SDK owner under the same directory lock", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "late-fallback");
+  const first = repository.bind("scope", "page"), second = repository.bind("scope", "page");
+  const queue = new Map(), requests = [];
+  const previous = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+  Object.defineProperty(window.navigator, "locks", { configurable: true, value: {
+    request(key, callback) {
+      requests.push(key);
+      const pending = (queue.get(key) ?? Promise.resolve()).then(() => callback({ name: key }));
+      queue.set(key, pending.catch(() => {}));
+      return pending;
+    },
+  } });
+  const setItem = window.Storage.prototype.setItem;
+  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  try {
+    const retained = await Promise.all([first.put("One", "Original"), second.put("Two", "Original")]);
+    const directoryLocks = requests.filter(key => key.endsWith(":sdk-directory"));
+    assert.equal(directoryLocks.length, 2);
+    assert.equal(directoryLocks[0], directoryLocks[1]);
+    first.release();
+    second.release();
+    assert.deepEqual(repository.recoverable("scope", "content").map(entry => entry.token).sort(),
+      retained.map(entry => entry.token).sort());
+  } finally {
+    first.release();
+    second.release();
+    window.Storage.prototype.setItem = setItem;
+    if (previous) Object.defineProperty(window.navigator, "locks", previous);
+    else delete window.navigator.locks;
+  }
+});
+
 test("a legacy draft remains owned when storage is too full to allocate a new record", async () => {
   const sdk = storage();
   const repository = new DraftRepository(sdk, "local", "full-storage");
@@ -451,6 +485,28 @@ test("a reopened browser draft can be acknowledged without allocating a second c
   }
 });
 
+test("an adopted browser draft can move to SDK storage when its existing record cannot grow", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "adopted-fallback");
+  const first = repository.bind("scope", "page"), recovering = repository.bind("scope", "page");
+  const retained = first.put("Original draft", "Saved");
+  first.release();
+  const sdkSet = sdk.set, browserSet = window.Storage.prototype.setItem;
+  sdk.set = () => { throw new Error("SDK full"); };
+  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  try {
+    assert.deepEqual(await recovering.recover(retained.token, retained.html, retained.base_html), retained);
+    sdk.set = sdkSet;
+    const newer = await recovering.put("A longer revised draft", "Saved");
+    assert.equal(newer.storage_kind, "sdk");
+    recovering.release();
+    assert.deepEqual(repository.recoverable("scope", "content"), [newer]);
+  } finally {
+    recovering.release();
+    window.Storage.prototype.setItem = browserSet;
+  }
+});
+
 test("acknowledgement waits for temporary storage access without exposing the saved draft again", () => {
   const repository = new DraftRepository(storage(), "local", "ack-retry");
   const first = repository.bind("scope", "page"), second = repository.bind("scope", "page");
@@ -481,6 +537,18 @@ test("an SDK backed by the same browser storage cannot clear its editor's browse
   const retained = first.put("Draft", "Original");
   first.release();
   assert.deepEqual(second.read(), retained);
+});
+
+test("a clean release allows another renderer without Web Locks to discard the draft", async () => {
+  const sdk = storage();
+  const first = new DraftRepository(sdk, "local", "clean-release").bind("scope", "page");
+  const retained = first.put("Draft", "Original");
+  first.release();
+  const { DraftRepository: ReloadedRepository } = await import("../../frontend/drafts.mjs?clean-release");
+  const reloaded = new ReloadedRepository(sdk, "local", "clean-release").bind("scope", "page");
+  assert.deepEqual(reloaded.read(), retained);
+  await reloaded.discard(retained.token);
+  assert.equal(reloaded.read(), null);
 });
 
 test("acknowledging a fallback save retires the older browser draft when access returns", () => {
