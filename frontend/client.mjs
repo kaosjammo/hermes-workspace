@@ -52,7 +52,8 @@ export class WorkspaceClient {
       state.revision < this.value.revision
     )
       return;
-    if (this.value?.scope_id !== state.scope_id) this.scopeVersion++;
+    if (this.value?.scope_id !== state.scope_id || this.value?.dataset_epoch !== state.dataset_epoch)
+      this.scopeVersion++;
     this.value = state.identity || this.value?.scope_id !== state.scope_id
       ? state : {...state, identity:this.value?.identity};
     for (const fn of this.listeners) fn();
@@ -173,31 +174,29 @@ export class WorkspaceClient {
       if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
     };
     assertSource();
-    const payload = { id: itemId, patch: { content: html }, expected_content: baseContent };
-    const savedItem = state => state.items.find(item => item.id === itemId);
+    const epoch = this.value.dataset_epoch === undefined ? {} : { expected_dataset_epoch: this.value.dataset_epoch };
     try {
-      return await this.command("update_item", payload);
+      const result = await this.command("update_item", {
+        id: itemId, patch: { content: html }, expected_content: baseContent, ...epoch,
+      });
+      assertSource();
+      return result;
     } catch (error) {
       assertSource();
-      // A competing write may have happened between the last poll and this save.
-      await this.load().catch(() => {});
-      assertSource();
-      const item = savedItem(this.value);
-      if (typeof item?.content !== "string" || item.deleted_at || item.content === baseContent)
-        throw error;
-      if (item.content === html) return item;
+      // Resolve a lost reply against fresh, Store-canonical content. A failed
+      // check cannot acknowledge the draft or turn the error into a conflict.
+      let check;
       try {
-        // With a changed preimage and the exact latest revision, the Store can
-        // only acknowledge matching canonical HTML. It cannot apply this write.
-        return await this.command("update_item", state => {
-          const latest = savedItem(state);
-          if (latest?.content !== item.content || latest.deleted_at) throw error;
-          return payload;
-        });
+        check = await this.command("check_page_content", { id: itemId, content: html, ...epoch });
       } catch {
         assertSource();
-        throw new ContentConflictError();
+        throw error;
       }
+      assertSource();
+      if (check?.matches === true && typeof check.content === "string") return check;
+      if (check?.matches === false && check.content !== baseContent)
+        throw new ContentConflictError();
+      throw error;
     }
   }
   /** Interchange shares the same write queue, owner fence and response publication. */

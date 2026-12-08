@@ -96,9 +96,15 @@ function fixture({ pending = false, rejectTitle = false, guardContent = false, l
       const state = snapshot();
       if (path === "/state") return structuredClone(state);
       calls.push({ key: key(), ...opts.body });
+      const canonical = html => html?.replaceAll("<b>", "<strong>").replaceAll("</b>", "</strong>");
+      if (opts.body.op === "check_page_content") {
+        const content = state.items[0].content;
+        return { result: { matches: content === canonical(opts.body.payload.content), content },
+          state: structuredClone(state) };
+      }
       if (opts.body.op === "update_item") {
         if (rejectTitle && opts.body.payload.patch.title !== undefined) throw new Error("Synthetic rejected rename");
-        const content = opts.body.payload.patch.content?.replaceAll("<b>", "<strong>").replaceAll("</b>", "</strong>");
+        const content = canonical(opts.body.payload.patch.content);
         if (guardContent && content !== undefined) {
           if (state.items[0].content === content)
             return { result: structuredClone(state.items[0]), state: structuredClone(state) };
@@ -278,33 +284,33 @@ test("conflicting autosave preserves the original preimage and rejected draft ac
   await mount({ ...f.ctx });
   assert.equal(document.querySelector(".ws-editor").textContent, "First competing save");
   assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
-  assert.equal(writes().length, 2);
+  assert.equal(writes().length, 1);
 
   await click("Replace saved content");
   saved.content = "<p>Second competing save</p>";
   f.snapshot().revision++;
   await tick(750);
-  assert.equal(writes()[2].payload.expected_content, "<p>First competing save</p>");
+  assert.equal(writes()[1].payload.expected_content, "<p>First competing save</p>");
   assert.equal(document.querySelector(".ws-editor").textContent, "Second competing save");
   assert.equal(document.querySelector('[aria-label="Unsaved draft"]').textContent, "Older draft");
 
   await click("Replace saved content");
   await tick(750);
-  assert.equal(writes()[4].payload.expected_content, "<p>Second competing save</p>");
+  assert.equal(writes()[2].payload.expected_content, "<p>Second competing save</p>");
   assert.equal(saved.content, "<p>Older draft</p>");
   await click("Home");
   assert.equal(button("Recover draft: Draft page"), undefined);
 });
 
-test("two editors retain separate drafts and a save acknowledgement clears only its own draft", () => {
+test("two editors retain separate drafts and a save acknowledgement clears only its own draft", async () => {
   const shared = storage();
   const first = new DraftRepository(shared, "local", "profile").bind("scope", "page");
   const second = new DraftRepository(shared, "local", "profile").bind("scope", "page");
   const firstDraft = first.put("First draft", "Original");
   assert.equal(second.read(), null, "Opening the second editor cannot recover a live first draft");
-  assert.throws(() => second.discard(firstDraft.token), /open in another editor/);
+  await assert.rejects(second.discard(firstDraft.token), /open in another editor/);
   const secondDraft = second.put("Second draft", "Original");
-  const newerFirst = first.put("Newer first draft", "Original", firstDraft.token);
+  const newerFirst = first.put("Newer first draft", "Original");
   second.acknowledge(secondDraft.token);
   first.acknowledge(firstDraft.token);
   assert.equal(second.read(), null);
@@ -377,9 +383,10 @@ test("a lost reply is reconciled against canonical HTML before saving the queued
   await act(async () => f.release());
   await tick();
   const writes = f.calls.filter(c => c.op === "update_item");
-  assert.equal(writes.length, 3);
-  assert.deepEqual(writes[0].payload.patch, writes[1].payload.patch);
-  assert.equal(writes[2].payload.expected_content, "<p><strong>First edit</strong></p>");
+  assert.equal(writes.length, 2);
+  const check = f.calls.find(c => c.op === "check_page_content");
+  assert.equal(check.payload.content, writes[0].payload.patch.content);
+  assert.equal(writes[1].payload.expected_content, "<p><strong>First edit</strong></p>");
   await act(async () => f.release());
   await tick();
   assert.equal(f.snapshot().items[0].content, "<p>Second edit</p>");

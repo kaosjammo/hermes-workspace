@@ -52,6 +52,7 @@ export function RichEditor({
   workspaceItems = [],
   onImage,
   draftBuffer = null,
+  datasetEpoch,
   comments = [],
   activeComment = null,
   hoveredComment = null,
@@ -113,7 +114,7 @@ export function RichEditor({
   };
   const retainDraft = (html) => {
     try {
-      retained.current = draftBuffer?.put(html, baseContent.current, retained.current?.token) ?? null;
+      retained.current = draftBuffer?.put(html, baseContent.current, datasetEpoch) ?? null;
       return retained.current;
     } catch (error) {
       latest.current.onError(error);
@@ -206,7 +207,9 @@ export function RichEditor({
   useEffect(() => {
     if (!draftBuffer) return;
     const renew = () => {
-      if (retained.current?.token) draftBuffer.renew?.();
+      if (retained.current?.token) {
+        try { draftBuffer.renew?.(); } catch {}
+      }
     };
     const release = () => draftBuffer.release?.();
     const heartbeat = setInterval(renew, 15_000);
@@ -734,15 +737,16 @@ export function RichEditor({
         ),
       ),
     );
-  const restoreDraft = () => {
+  const restoreDraft = async () => {
     const clean = sanitizeHTML(recovery.html);
     const expectedContent = item.content ?? "";
     try {
-      retained.current = draftBuffer?.put(clean, expectedContent, recovery.token) ?? null;
+      retained.current = await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null;
     } catch (error) {
       onError(error);
       return;
     }
+    if (!mounted.current || !root.current) return;
     root.current.innerHTML = clean;
     baseContent.current = expectedContent;
     recoveryRef.current = null;
@@ -759,7 +763,9 @@ export function RichEditor({
     root.current.focus();
   };
   const savedContent = item.content ?? "";
-  const replaceSaved = recovery && recovery.base_html !== savedContent && recovery.html !== savedContent;
+  const replaceSaved = recovery && recovery.html !== savedContent &&
+    (recovery.base_html !== savedContent ||
+      (recovery.base_epoch !== undefined && recovery.base_epoch !== datasetEpoch));
   return h(
     "section",
     { className: "ws-rich-editor", "aria-label": "Visual editor" },
@@ -784,13 +790,14 @@ export function RichEditor({
         h(
           Action,
           {
-            onClick: () => {
+            onClick: async () => {
               try {
-                if (recovery.token) draftBuffer?.discard(recovery.token);
+                if (recovery.token) await draftBuffer?.discard(recovery.token);
               } catch (error) {
                 onError(error);
                 return;
               }
+              if (!mounted.current || !root.current) return;
               retained.current = null;
               recoveryRef.current = null;
               setRecovery(null);

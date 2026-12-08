@@ -164,6 +164,24 @@ class StoreTests(unittest.TestCase):
         self.store.finish_run(run['id'], 'cancelled')
         self.assertEqual(self.item(page_id)['content'], result['content'])
 
+    def test_content_check_and_save_use_dataset_epoch_even_when_restore_preserves_id_and_body(self):
+        page = self.page(content='<p>Original</p>')
+        snapshot = self.store.snapshot(include_identity=True)
+        epoch = snapshot['dataset_epoch']
+        backup = self.store.backup_snapshot()
+        self.store.restore_snapshot(backup)
+        restored = self.store.snapshot(include_identity=True)
+        self.assertEqual(restored['scope_id'], snapshot['scope_id'])
+        self.assertNotEqual(restored['dataset_epoch'], epoch)
+        with self.assertRaisesRegex(StoreError, 'dataset was replaced'):
+            self.op('update_item', id=page['id'], patch={'content': '<p>Stale draft</p>'},
+                    expected_content=page['content'], expected_dataset_epoch=epoch,
+                    expected_revision=restored['revision'])
+        check = self.op('check_page_content', id=page['id'], content='<p>Original<!-- dropped --></p>',
+                        expected_dataset_epoch=restored['dataset_epoch'], expected_revision=snapshot['revision'])
+        self.assertEqual(check, {'matches': True, 'content': page['content']})
+        self.assertEqual(self.store.snapshot(include_identity=True), restored)
+
     def test_trash_restore_purge_and_nested_groups(self):
         folder = self.op('create_item', kind='folder', title='Folder')
         inner = self.op('create_item', kind='folder', title='Inner', parent_id=folder['id'])

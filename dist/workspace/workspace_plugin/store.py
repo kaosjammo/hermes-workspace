@@ -396,6 +396,7 @@ class Store:
                     item['content_revision'] = revisions[item['id']]
             if include_identity:
                 result['identity'] = self._identity_view(state,human_actor)
+                result['dataset_epoch'] = state['_section_epoch']
             if parent is None:
                 conn.commit()
             return result
@@ -1162,7 +1163,9 @@ class Store:
         fields = {
             'set_username':({'name'},{'name'}),
             'create_item':({'kind','title','parent_id','database_id','content','properties'},{'kind','title'}),
-            'update_item':({'id','patch','expected_content'},{'id','patch'}), 'open_item':({'id'},{'id'}),
+            'update_item':({'id','patch','expected_content','expected_dataset_epoch'},{'id','patch'}),
+            'check_page_content':({'id','content','expected_dataset_epoch'},{'id','content'}),
+            'open_item':({'id'},{'id'}),
             'reorder_item':({'id','target_id','position'},{'id','target_id','position'}),
             'trash':({'id'},{'id'}), 'restore':({'id'},{'id'}), 'purge':({'id'},{'id'}),
             'add_comment':({'item_id','text','anchor','target_item_ids'},{'item_id','text'}),
@@ -1186,6 +1189,11 @@ class Store:
         if 'expected_content' in payload:
             _keys(payload['patch'], {'content'}, {'content'})
             expected_content = _text(payload['expected_content'], 'expected content', MAX_CONTENT, empty=True)
+        expected_dataset = payload.get('expected_dataset_epoch')
+        if 'expected_dataset_epoch' in payload:
+            _identifier(expected_dataset, 'dataset epoch')
+            if op == 'update_item' and expected_content is None:
+                raise StoreError('A dataset-guarded page save requires expected content')
         if op == 'reorder_item':
             if type(revision) is not int or revision < 0:
                 raise StoreError('Navigation reordering requires the captured Workspace revision', 409)
@@ -1206,6 +1214,12 @@ class Store:
             return [item for item in snapshot['items'] if item['deleted_at'] is None and item['kind'] != 'folder' and query in (item['title'] + ' ' + _plain(item['content']) + ' ' + ' '.join(v for v in item['properties'].values() if isinstance(v,str))).casefold()][:200]
 
         def action(state):
+            if expected_dataset is not None and expected_dataset != state['_section_epoch']:
+                raise StoreError('The Workspace dataset was replaced.', 409)
+            if op == 'check_page_content':
+                item = self._item(state, payload['id'], active=True)
+                return {'matches': item['content'] == _content(payload['content']),
+                        'content': item['content']}
             if op == 'set_username':
                 from .identity import username
                 if type(revision) is not int:
@@ -1390,6 +1404,8 @@ class Store:
                 row['properties'] = compatible
                 row['updated_at'] = _now()
             return item
+        if op == 'check_page_content':
+            return self._transaction(action,skip_unchanged=True)
         return self._transaction(action,revision,skip_unchanged=expected_content is not None)
 
     def _targets(self, state, targets, active=False):

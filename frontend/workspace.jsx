@@ -777,7 +777,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
               ? h(Trash, { state, command, onError: report, confirm })
               : item
                   ? h(Document, {
-                      key: JSON.stringify([state.scope_id, item.id]),
+                      key: JSON.stringify([state.scope_id, state.dataset_epoch, item.id]),
                       item,
                       state,
                       client,
@@ -1639,6 +1639,7 @@ function Document({
                   registerFlush: registerBodyFlush,
                   onError,
                   draftBuffer,
+                  datasetEpoch: state.dataset_epoch,
                   attachments: state.attachments,
                   onImage: async (file) => {
                     const data_base64 = await fileBase64(file);

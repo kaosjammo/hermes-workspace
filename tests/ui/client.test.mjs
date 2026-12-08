@@ -205,8 +205,8 @@ test("a delayed autosave cannot capture a replacement dataset with the same item
     return { result: {}, state: replacement };
   } }, () => ["same-route", 1]);
   const item = { id: "same-id", content: "<p>Original</p>" };
-  const original = { ...state(), items: [item] };
-  const replacement = { ...original, scope_id: "replacement", revision: 2 };
+  const original = { ...state(), items: [item], dataset_epoch: "before-restore" };
+  const replacement = { ...original, dataset_epoch: "after-restore", revision: 2 };
   client.accept(original);
   const source = { scope: original.scope_id, generation: client.scopeVersion };
   const first = client.savePageContent(item.id, "<p>First</p>", item.content, source);
@@ -217,7 +217,22 @@ test("a delayed autosave cannot capture a replacement dataset with the same item
   await assert.rejects(first, StaleWorkspaceError);
   await assert.rejects(queued, StaleWorkspaceError);
   assert.equal(calls.length, 1);
+  assert.equal(calls[0].payload.expected_dataset_epoch, "before-restore");
   assert.deepEqual(client.snapshot().items, [item]);
+});
+
+test("a failed content check never acknowledges a stale cached copy", async () => {
+  const item = { id: "page", content: "<p>Draft</p>" };
+  const client = new WorkspaceClient({
+    rest: async (_path, opts) => {
+      if (opts.body.op === "check_page_content") throw new Error("Transport unavailable");
+      throw new Error("Workspace revision changed");
+    },
+  }, () => ["same-route", 1]);
+  client.accept({ ...state(), items: [item] });
+  const source = { scope: "synthetic-a", generation: client.scopeVersion };
+  await assert.rejects(client.savePageContent(item.id, item.content, "<p>Original</p>", source),
+    /Workspace revision changed/);
 });
 test("late GET cannot rebind a newer same-route storage scope", async () => {
   const wait = deferred();

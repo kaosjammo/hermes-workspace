@@ -1,4 +1,6 @@
 const draftLeaseMs = 120_000;
+const liveEditors = new Set();
+const releasedEditors = new Set();
 
 /** Recovery buffers only. The server remains authoritative; opening never writes a draft. */
 export class DraftRepository {
@@ -14,7 +16,7 @@ export class DraftRepository {
     if (!prefix) throw new Error("Unknown recovery field.");
     return `${prefix}:v1:${JSON.stringify([this.connectionId, this.profile, scopeId])}`;
   }
-  list(scopeId, field = "content") {
+  listLegacy(scopeId, field) {
     const entries = this.storage.get(this.key(scopeId, field), []);
     return Array.isArray(entries) ? entries.filter(entry =>
       entry?.version === 1 && entry.connection_id === this.connectionId &&
@@ -24,52 +26,149 @@ export class DraftRepository {
         field === "discussion" ? entry.draft && typeof entry.draft === "object" && !Array.isArray(entry.draft) :
           typeof entry[field === "title" ? "title" : "html"] === "string")) : [];
   }
-  available(scopeId, entry, owner) {
-    return !entry.owner || entry.owner === owner ||
-      !(this.storage.get(this.leaseKey(scopeId, entry.owner), 0) > Date.now());
+  contentPrefix(scopeId) {
+    // The SDK store exposes no key enumeration or cross-window transaction.
+    // Keep each browser editor's record in its own namespaced storage slot.
+    return `hermes.workspace.document-draft.v2:${JSON.stringify([this.connectionId, this.profile, scopeId])}:`;
   }
-  leaseKey(scopeId, owner) {
-    return `${this.key(scopeId)}:editor:${owner}`;
+  listContent(scopeId) {
+    const prefix = this.contentPrefix(scopeId);
+    const local = window.localStorage;
+    return Object.keys(local).filter(key => key.startsWith(prefix)).flatMap(key => {
+      try {
+        const entry = JSON.parse(local.getItem(key));
+        return entry?.version === 2 && typeof entry.item_id === "string" &&
+          typeof entry.token === "string" && typeof entry.html === "string" &&
+          key === prefix + entry.owner ? [entry] : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+  available(scopeId, entry, owner) {
+    if (entry.version !== 2 || entry.owner === owner) return true;
+    const slot = this.contentPrefix(scopeId) + entry.owner;
+    return !liveEditors.has(slot) &&
+      !(Number(window.localStorage.getItem(`${slot}:active`)) > Date.now());
   }
   recoverable(scopeId, field) {
-    return this.list(scopeId, field).filter(entry => field !== "content" || this.available(scopeId, entry));
+    const legacy = this.listLegacy(scopeId, field);
+    if (field !== "content") return legacy;
+    try {
+      return [...legacy, ...this.listContent(scopeId).filter(entry => this.available(scopeId, entry))];
+    } catch {
+      return legacy;
+    }
+  }
+  bindContent(scopeId, itemId) {
+    const prefix = this.contentPrefix(scopeId), owner = crypto.randomUUID(), slot = prefix + owner;
+    const entries = () => [...this.listLegacy(scopeId, "content"), ...this.listContent(scopeId)]
+      .filter(entry => entry.item_id === itemId);
+    const renew = () => {
+      activate();
+      window.localStorage.setItem(`${slot}:active`, String(Date.now() + draftLeaseMs));
+    };
+    let deactivate;
+    const activate = () => {
+      if (deactivate) return;
+      liveEditors.add(slot);
+      releasedEditors.delete(slot);
+      let release;
+      const active = new Promise(resolve => { release = resolve; });
+      void window.navigator.locks?.request(slot, () => active).catch(() => {});
+      deactivate = () => {
+        release();
+        liveEditors.delete(slot);
+        deactivate = undefined;
+        if (!window.navigator.locks) releasedEditors.add(slot);
+        try { window.localStorage.removeItem(`${slot}:active`); } catch {}
+      };
+    };
+    const remove = entry => {
+      if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
+      else this.storage.set(this.key(scopeId),
+        this.listLegacy(scopeId, "content").filter(old => old.token !== entry.token));
+    };
+    const withDraft = async (token, change) => {
+      if (!token) return change();
+      const entry = entries().find(draft => draft.token === token);
+      if (!entry) throw new Error("This recovery draft changed. Reopen the page to review it.");
+      const key = prefix + (entry.owner ?? entry.token);
+      if (!this.available(scopeId, entry, owner)) throw new Error("This draft is open in another editor.");
+      const apply = (canRemove = true) => {
+        if (!entries().some(draft => draft.token === token))
+          throw new Error("This recovery draft changed. Reopen the page to review it.");
+        return change(entry, canRemove);
+      };
+      if (entry.owner === owner) return apply();
+      if (!window.navigator.locks) return apply(entry.version !== 2 || releasedEditors.has(key));
+      return window.navigator.locks.request(key, { ifAvailable: true }, lock => {
+        if (!lock) throw new Error("This draft is open in another editor.");
+        return apply();
+      });
+    };
+    const put = (html, baseHtml, baseEpoch) => {
+      renew();
+      const entry = { version: 2, item_id: itemId, owner, html, base_html: baseHtml,
+        ...(baseEpoch === undefined ? {} : { base_epoch: baseEpoch }),
+        token: crypto.randomUUID(), updated_at: new Date().toISOString() };
+      window.localStorage.setItem(slot, JSON.stringify(entry));
+      if (JSON.parse(window.localStorage.getItem(slot))?.token !== entry.token)
+        throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
+      return entry;
+    };
+    return {
+      read: () => {
+        try {
+          return entries().filter(entry => this.available(scopeId, entry, owner))
+            .sort((a, b) => b.updated_at?.localeCompare(a.updated_at ?? "") || 0)[0] ?? null;
+        } catch {
+          return this.listLegacy(scopeId, "content").findLast(entry => entry.item_id === itemId) ?? null;
+        }
+      },
+      activate,
+      put,
+      renew,
+      release: () => deactivate?.(),
+      recover: (token, html, baseHtml, baseEpoch) => {
+        activate();
+        return withDraft(token, (entry, canRemove) => {
+          if (!deactivate) throw new Error("Reopen the page to recover this draft.");
+          const retained = put(html, baseHtml, baseEpoch);
+          if (entry && entry.owner !== owner && canRemove) remove(entry);
+          return retained;
+        });
+      },
+      acknowledge: token => {
+        if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
+          window.localStorage.removeItem(slot);
+      },
+      discard: token => withDraft(token, (entry, canRemove) => {
+        if (entry && !canRemove) throw new Error("Discard this draft from the original editor.");
+        if (entry) remove(entry);
+      }),
+    };
   }
   bind(scopeId, itemId, field = "content", propertyId = "") {
+    if (field === "content") return this.bindContent(scopeId, itemId);
     if (field === "property" && !propertyId) throw new Error("A property draft needs its column.");
     const matches = entry => entry.item_id === itemId && (field !== "property" || entry.property_id === propertyId);
-    const owner = field === "content" ? crypto.randomUUID() : undefined;
-    const available = entry => field !== "content" || this.available(scopeId, entry, owner);
-    const read = () => this.list(scopeId, field).findLast(entry => matches(entry) && available(entry)) ?? null;
+    const read = () => this.listLegacy(scopeId, field).findLast(matches) ?? null;
     const remove = token => {
-      const entries = this.list(scopeId, field);
-      const entry = entries.find(candidate => matches(candidate) && candidate.token === token);
-      if (!entry) return;
-      if (!available(entry)) throw new Error("This draft is open in another editor.");
-      this.storage.set(this.key(scopeId, field), entries.filter(candidate => candidate !== entry));
-    };
-    const renew = () => {
-      if (owner) this.storage.set(this.leaseKey(scopeId, owner), Date.now() + draftLeaseMs);
+      this.storage.set(this.key(scopeId, field),
+        this.listLegacy(scopeId, field).filter(entry => !matches(entry) || entry.token !== token));
     };
     return {
       read,
-      renew,
-      release: () => { if (owner) this.storage.remove?.(this.leaseKey(scopeId, owner)); },
-      put: (value, baseValue, previousToken) => {
-        const entries = this.list(scopeId, field);
-        const previous = entries.find(entry => matches(entry) && entry.token === previousToken);
-        if (previous && !available(previous)) throw new Error("This draft is open in another editor.");
+      put: (value, baseValue) => {
+        const entries = this.listLegacy(scopeId, field);
         const payload = field === "title" ? { title: value, base_title: baseValue, field: "title" } :
           field === "property" ? { value: structuredClone(value), base_value: structuredClone(baseValue), property_id: propertyId, field: "property" } :
-            field === "discussion" ? { draft: structuredClone(value), field: "discussion" } : { html: value, base_html: baseValue };
+            { draft: structuredClone(value), field: "discussion" };
         const entry = { version: 1, connection_id: this.connectionId, profile: this.profile,
-          scope_id: scopeId, item_id: itemId, ...payload, ...(owner ? { owner } : {}),
-          token: crypto.randomUUID(), updated_at: new Date().toISOString() };
-        // Concurrent editors of one page retain separate drafts. Other fields
-        // keep their existing single recovery entry per item/property.
-        const keep = old => !matches(old) || (field === "content" && old.token !== previousToken);
-        renew();
-        this.storage.set(this.key(scopeId, field), [...entries.filter(keep), entry]);
-        if (!this.list(scopeId, field).some(saved => saved.token === entry.token))
+          scope_id: scopeId, item_id: itemId, ...payload, token: crypto.randomUUID(), updated_at: new Date().toISOString() };
+        this.storage.set(this.key(scopeId, field), [...entries.filter(old => !matches(old)), entry]);
+        if (read()?.token !== entry.token)
           throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
         return entry;
       },
