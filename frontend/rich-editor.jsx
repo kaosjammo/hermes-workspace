@@ -164,15 +164,19 @@ export function RichEditor({
         return save(html, baseContent.current);
       })
       .then(
-        (result) => {
+        async (result) => {
           baseContent.current = result?.content ?? html;
           if (revision === editRevision.current) {
             const token = retained.current?.token ?? savedToken;
             if (token) draftBuffer?.acknowledge(token);
             retained.current = null;
             if (mounted.current) setStatus("Saved");
-          } else if (retained.current && mounted.current) {
-            return retainDraft(retained.current.html);
+          } else {
+            const newerRevision = editRevision.current;
+            while (draftWrite.current) await draftWrite.current;
+            if (mounted.current && editRevision.current === newerRevision && retained.current &&
+                retained.current.base_html !== baseContent.current)
+              await retainDraft(retained.current.html);
           }
         },
         async (error) => {
@@ -241,14 +245,15 @@ export function RichEditor({
       }
     };
     const release = () => draftBuffer.release?.();
+    const resume = () => { draftBuffer.resume?.(); renew(); };
     const heartbeat = setInterval(renew, 15_000);
     window.addEventListener("pagehide", release);
-    window.addEventListener("pageshow", renew);
+    window.addEventListener("pageshow", resume);
     return () => {
       current = false;
       clearInterval(heartbeat);
       window.removeEventListener("pagehide", release);
-      window.removeEventListener("pageshow", renew);
+      window.removeEventListener("pageshow", resume);
       release();
     };
   }, [draftBuffer]);

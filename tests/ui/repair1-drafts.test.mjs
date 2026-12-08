@@ -59,6 +59,27 @@ const storage = () => {
     remove: (key) => data.delete(key),
   };
 };
+function withWebLocks() {
+  const previous = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+  const pending = new Map(), requests = [];
+  const locks = {
+    request(key, options, action = options) {
+      requests.push(key);
+      if (options.ifAvailable && pending.has(key)) return Promise.resolve().then(() => action(null));
+      const request = (pending.get(key) ?? Promise.resolve()).then(() => action({ name: key }));
+      const tail = request.catch(() => {}).finally(() => {
+        if (pending.get(key) === tail) pending.delete(key);
+      });
+      pending.set(key, tail);
+      return request;
+    },
+  };
+  Object.defineProperty(window.navigator, "locks", { configurable: true, value: locks });
+  return { locks, requests, restore() {
+    if (previous) Object.defineProperty(window.navigator, "locks", previous);
+    else delete window.navigator.locks;
+  } };
+}
 function fixture({ pending = false, rejectTitle = false, guardContent = false, loseSave = false } = {}) {
   const snapshots = new Map(),
     calls = [];
@@ -329,6 +350,8 @@ test("a failed Web Lock registration leaves a foreign draft copy-only", async ()
     const retained = first.put("First draft", "Original");
     assert.equal(retained.lock_verified, false);
     first.release();
+    const prefix = new DraftRepository(shared, "local", "failed-lock").contentPrefix("scope");
+    window.localStorage.removeItem(`${prefix}${retained.owner}:active`);
     await assert.rejects(second.discard(retained.token), /original editor/);
     await second.recover(retained.token, "Copied draft", "Original");
     assert.deepEqual(first.read(), retained);
@@ -437,6 +460,7 @@ test("a legacy draft remains owned when storage is too full to allocate a new re
   sdk.set(key, [entry]);
   sdk.set = () => { throw new Error("Storage full"); };
   const editor = repository.bind("scope", "page"), peer = repository.bind("scope", "page");
+  const lockHarness = withWebLocks();
   const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
   Object.defineProperty(window, "localStorage", { configurable: true,
     get() { throw new window.DOMException("Storage full", "QuotaExceededError"); } });
@@ -445,6 +469,7 @@ test("a legacy draft remains owned when storage is too full to allocate a new re
     assert.equal(peer.read(), null);
     await assert.rejects(peer.discard(entry.token), /open in another editor/);
     editor.release();
+    lockHarness.restore();
     assert.deepEqual(peer.read(), entry);
   } finally {
     editor.release();
@@ -457,8 +482,12 @@ test("a reopened browser draft can be acknowledged without allocating a second c
   const repository = new DraftRepository(sdk, "local", "quota-recovery");
   const first = repository.bind("scope", "page"), recovering = repository.bind("scope", "page");
   const peer = repository.bind("scope", "page");
-  const draft = first.put("Existing draft", "Original");
+  const lockHarness = withWebLocks();
+  first.put("Existing draft", "Original");
+  await tick();
+  const draft = first.read();
   first.release();
+  await tick();
   sdk.set = () => { throw new Error("Storage full"); };
   const setItem = window.Storage.prototype.setItem;
   window.Storage.prototype.setItem = function (key, value) {
@@ -481,6 +510,7 @@ test("a reopened browser draft can be acknowledged without allocating a second c
   } finally {
     recovering.release();
     peer.release();
+    lockHarness.restore();
     window.Storage.prototype.setItem = setItem;
   }
 });
@@ -489,8 +519,12 @@ test("an adopted browser draft can move to SDK storage when its existing record 
   const sdk = storage();
   const repository = new DraftRepository(sdk, "local", "adopted-fallback");
   const first = repository.bind("scope", "page"), recovering = repository.bind("scope", "page");
-  const retained = first.put("Original draft", "Saved");
+  const lockHarness = withWebLocks();
+  first.put("Original draft", "Saved");
+  await tick();
+  const retained = first.read();
   first.release();
+  await tick();
   const sdkSet = sdk.set, browserSet = window.Storage.prototype.setItem;
   sdk.set = () => { throw new Error("SDK full"); };
   window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
@@ -500,10 +534,73 @@ test("an adopted browser draft can move to SDK storage when its existing record 
     const newer = await recovering.put("A longer revised draft", "Saved");
     assert.equal(newer.storage_kind, "sdk");
     recovering.release();
+    lockHarness.restore();
     assert.deepEqual(repository.recoverable("scope", "content"), [newer]);
   } finally {
     recovering.release();
     window.Storage.prototype.setItem = browserSet;
+  }
+});
+
+test("an SDK write queued before release can be recovered and discarded immediately after reload", async () => {
+  const sdk = storage(), lockHarness = withWebLocks();
+  const repository = new DraftRepository(sdk, "local", "closed-fallback");
+  const owner = repository.bind("scope", "page"), reader = repository.bind("scope", "page");
+  let unblock;
+  const blocked = new Promise(resolve => { unblock = resolve; });
+  const directoryKey = repository.contentPrefix("scope") + "sdk-directory";
+  const directory = lockHarness.locks.request(directoryKey, () => blocked);
+  const setItem = window.Storage.prototype.setItem;
+  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  try {
+    const pending = owner.put("Draft waiting to persist", "Original");
+    owner.release();
+    unblock();
+    await directory;
+    const draft = await pending;
+    assert.equal(reader.read().token, draft.token);
+    await reader.discard(draft.token);
+    assert.equal(reader.read(), null);
+  } finally {
+    unblock();
+    window.Storage.prototype.setItem = setItem;
+    lockHarness.restore();
+  }
+});
+
+test("an earlier save acknowledgement cannot replace a newer draft queued for SDK storage", async () => {
+  await act(async () => { switchConnection("local"); switchProfile("pending-fallback-rebase"); });
+  const f = fixture({ pending: true, guardContent: true });
+  const repository = new DraftRepository(f.ctx.storage, "local", "pending-fallback-rebase");
+  const lockHarness = withWebLocks();
+  const setItem = window.Storage.prototype.setItem;
+  let unblock = () => {};
+  try {
+    await mount(f.ctx);
+    await type("First edit");
+    await tick(750);
+    const scope = f.snapshot().scope_id;
+    const prefix = repository.contentPrefix(scope);
+    f.ctx.storage.remove(prefix + "sdk-directory");
+    const directory = lockHarness.locks.request(prefix + "sdk-directory",
+      () => new Promise(resolve => { unblock = resolve; }));
+    window.Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith(prefix)) throw new window.DOMException("Storage full", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    };
+    await type("Second edit");
+    await act(async () => f.release());
+    unblock();
+    await directory;
+    await tick();
+    await act(async () => root.render(null));
+    const retained = repository.recoverable(scope, "content");
+    assert.deepEqual(retained.map(entry => [entry.html, entry.base_html]),
+      [["<p>Second edit</p>", "<p>First edit</p>"]]);
+  } finally {
+    unblock();
+    window.Storage.prototype.setItem = setItem;
+    lockHarness.restore();
   }
 });
 

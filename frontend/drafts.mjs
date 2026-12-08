@@ -102,7 +102,9 @@ export class DraftRepository {
     };
     const directoryOperation = action => window.navigator.locks
       ? window.navigator.locks.request(`${prefix}sdk-directory`, action) : action();
+    let closed = false;
     const prepare = () => {
+      closed = false;
       try {
         const registration = directoryOperation(registerSdkOwner);
         return registration?.catch(() => {});
@@ -110,6 +112,7 @@ export class DraftRepository {
     };
     const renew = () => {
       retryAcknowledgements(prefix);
+      if (closed) return;
       activate();
       const expires = Date.now() + draftLeaseMs;
       try { window.localStorage.setItem(`${slot}:active`, String(expires)); } catch {}
@@ -190,18 +193,18 @@ export class DraftRepository {
         liveEditors.add(key);
         claimedDraft = { entry, key, done };
       });
+      const lease = entry.version === 2 ? this.lease(key, entry) : null;
+      const released = lease === 0 || lease === "0";
       if (!window.navigator.locks) {
-        const lease = entry.version === 2 ? this.lease(key, entry) : null;
         liveEditors.add(key);
         try {
-          const result = await apply(entry.version !== 2 || lease === 0 || lease === "0");
-          if (result?.token === token) void hold(result);
+          const result = await apply(entry.version !== 2 || released);
           return result;
         } finally {
           if (claimedDraft?.key !== key) liveEditors.delete(key);
         }
       }
-      if (entry.version === 2 && !entry.lock_verified) return apply(false);
+      if (entry.version === 2 && !entry.lock_verified && !released) return apply(false);
       return new Promise((resolve, reject) => {
         window.navigator.locks.request(key, { ifAvailable: true }, async lock => {
           if (!lock) throw new Error("This draft is open in another editor.");
@@ -242,13 +245,14 @@ export class DraftRepository {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
           if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
+          if (closed) window.localStorage.setItem(`${slot}:active`, "0");
           if (claimedDraft) acknowledge(claimedDraft.entry.token);
           return entry;
         }
       } catch {}
       const writeFallback = () => {
         const fallback = { ...entry, storage_kind: "sdk" };
-        this.storage.set(sdkLease, Date.now() + draftLeaseMs);
+        this.storage.set(sdkLease, closed ? 0 : Date.now() + draftLeaseMs);
         this.storage.set(sdkSlot, fallback);
         if (this.storage.get(sdkSlot, null)?.token !== entry.token)
           throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
@@ -296,13 +300,15 @@ export class DraftRepository {
         }
       },
       prepare,
+      resume: () => { closed = false; },
       put,
       renew,
       release: () => {
+        closed = true;
         releaseClaim();
         deactivate?.();
         const removeReservation = () => {
-          if (this.storage.get(sdkSlot, null)) return;
+          if (!closed || this.storage.get(sdkSlot, null)) return;
           const owners = this.sdkOwners(prefix);
           if (owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, owners.filter(id => id !== owner));
         };
@@ -318,7 +324,8 @@ export class DraftRepository {
           } catch (error) {
             // The original record stays put when a second copy cannot fit.
             // Hold its lock until the guarded save acknowledges this draft.
-            if (entry) return canRemove ? entry : { ...entry, token: undefined };
+            if (entry) return canRemove && (entry.owner === owner || window.navigator.locks)
+              ? entry : { ...entry, token: undefined };
             throw error;
           }
           if (entry && canRemove && entry.owner !== owner &&

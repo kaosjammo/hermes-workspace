@@ -1680,7 +1680,9 @@ var DraftRepository = class {
       if (!this.sdkOwners(prefix).includes(owner)) throw new Error("Draft recovery could not be retained.");
     };
     const directoryOperation = (action) => window.navigator.locks ? window.navigator.locks.request(`${prefix}sdk-directory`, action) : action();
+    let closed = false;
     const prepare = () => {
+      closed = false;
       try {
         const registration = directoryOperation(registerSdkOwner);
         return registration?.catch(() => {
@@ -1690,6 +1692,7 @@ var DraftRepository = class {
     };
     const renew = () => {
       retryAcknowledgements(prefix);
+      if (closed) return;
       activate();
       const expires = Date.now() + draftLeaseMs;
       try {
@@ -1780,18 +1783,18 @@ var DraftRepository = class {
         liveEditors.add(key);
         claimedDraft = { entry: entry2, key, done };
       });
+      const lease = entry.version === 2 ? this.lease(key, entry) : null;
+      const released = lease === 0 || lease === "0";
       if (!window.navigator.locks) {
-        const lease = entry.version === 2 ? this.lease(key, entry) : null;
         liveEditors.add(key);
         try {
-          const result = await apply(entry.version !== 2 || lease === 0 || lease === "0");
-          if (result?.token === token) void hold(result);
+          const result = await apply(entry.version !== 2 || released);
           return result;
         } finally {
           if (claimedDraft?.key !== key) liveEditors.delete(key);
         }
       }
-      if (entry.version === 2 && !entry.lock_verified) return apply(false);
+      if (entry.version === 2 && !entry.lock_verified && !released) return apply(false);
       return new Promise((resolve, reject) => {
         window.navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
           if (!lock) throw new Error("This draft is open in another editor.");
@@ -1843,6 +1846,7 @@ var DraftRepository = class {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
           if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
+          if (closed) window.localStorage.setItem(`${slot}:active`, "0");
           if (claimedDraft) acknowledge(claimedDraft.entry.token);
           return entry;
         }
@@ -1850,7 +1854,7 @@ var DraftRepository = class {
       }
       const writeFallback = () => {
         const fallback = { ...entry, storage_kind: "sdk" };
-        this.storage.set(sdkLease, Date.now() + draftLeaseMs);
+        this.storage.set(sdkLease, closed ? 0 : Date.now() + draftLeaseMs);
         this.storage.set(sdkSlot, fallback);
         if (this.storage.get(sdkSlot, null)?.token !== entry.token)
           throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
@@ -1895,13 +1899,17 @@ var DraftRepository = class {
         }
       },
       prepare,
+      resume: () => {
+        closed = false;
+      },
       put,
       renew,
       release: () => {
+        closed = true;
         releaseClaim();
         deactivate?.();
         const removeReservation = () => {
-          if (this.storage.get(sdkSlot, null)) return;
+          if (!closed || this.storage.get(sdkSlot, null)) return;
           const owners = this.sdkOwners(prefix);
           if (owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, owners.filter((id) => id !== owner));
         };
@@ -1919,7 +1927,7 @@ var DraftRepository = class {
           try {
             retained = await put(html, baseHtml, baseEpoch);
           } catch (error) {
-            if (entry) return canRemove ? entry : { ...entry, token: void 0 };
+            if (entry) return canRemove && (entry.owner === owner || window.navigator.locks) ? entry : { ...entry, token: void 0 };
             throw error;
           }
           if (entry && canRemove && entry.owner !== owner && claimedDraft?.entry.token !== retained.token && retained.token !== entry.token) remove(entry);
@@ -4778,15 +4786,18 @@ function RichEditor({
         );
       return save(html, baseContent.current);
     }).then(
-      (result) => {
+      async (result) => {
         baseContent.current = result?.content ?? html;
         if (revision === editRevision.current) {
           const token = retained.current?.token ?? savedToken;
           if (token) draftBuffer?.acknowledge(token);
           retained.current = null;
           if (mounted.current) setStatus("Saved");
-        } else if (retained.current && mounted.current) {
-          return retainDraft(retained.current.html);
+        } else {
+          const newerRevision = editRevision.current;
+          while (draftWrite.current) await draftWrite.current;
+          if (mounted.current && editRevision.current === newerRevision && retained.current && retained.current.base_html !== baseContent.current)
+            await retainDraft(retained.current.html);
         }
       },
       async (error) => {
@@ -4866,14 +4877,18 @@ function RichEditor({
       }
     };
     const release = () => draftBuffer.release?.();
+    const resume = () => {
+      draftBuffer.resume?.();
+      renew();
+    };
     const heartbeat = setInterval(renew, 15e3);
     window.addEventListener("pagehide", release);
-    window.addEventListener("pageshow", renew);
+    window.addEventListener("pageshow", resume);
     return () => {
       current = false;
       clearInterval(heartbeat);
       window.removeEventListener("pagehide", release);
-      window.removeEventListener("pageshow", renew);
+      window.removeEventListener("pageshow", resume);
       release();
     };
   }, [draftBuffer]);
