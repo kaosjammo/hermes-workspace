@@ -5,7 +5,7 @@ import {
   StaleWorkspaceError,
 } from "../../frontend/client.mjs";
 import { locateAnchor, visibleComments } from "../../frontend/editor.mjs";
-import { tableRows, boardGroups } from "../../frontend/database.mjs";
+import { tableRows, boardGroups, formulaError } from "../../frontend/database.mjs";
 const deferred = () => {
   let resolve;
   const promise = new Promise((r) => (resolve = r));
@@ -174,6 +174,23 @@ test("mixed formula results retain text and booleans and place missing and error
   assert.deepEqual(ids("asc"), ["minus", "two", "two-string", "ten-string", "boolean", "empty", "error", "missing"]);
   assert.deepEqual(ids("desc"), ["two", "minus", "boolean", "ten-string", "two-string", "empty", "error", "missing"]);
   assert.deepEqual(ids("desc", "text").slice(0, 2), ["ten-string", "empty"]);
+});
+
+test("formula sort distinguishes record title and ignores inherited error entries", () => {
+  const columns = [
+    { id: "constructor", type: "formula" },
+    { id: "title", type: "formula" },
+  ];
+  const rows = [
+    { id: "ten", title: "Item 2", properties: { constructor: 10, title: null }, formula_errors: { title: "Error" } },
+    { id: "two", title: "Item 10", properties: { constructor: 2, title: 2 }, formula_errors: { other: "Error" } },
+  ];
+  assert.equal(formulaError(rows[1], "constructor"), undefined);
+  assert.equal(formulaError(rows[0], "title"), "Error");
+  assert.deepEqual(tableRows(rows, columns, { sort: "constructor" }), [rows[1], rows[0]]);
+  assert.deepEqual(tableRows(rows, columns, { sort: "title", sortByTitle: false }), [rows[1], rows[0]]);
+  assert.deepEqual(tableRows(rows, columns, { sortByTitle: true }), rows);
+  assert.deepEqual(tableRows(rows, columns, { sort: "title" }), rows);
 });
 
 test("production writes require a loaded scope and forward exactly the captured scope", async () => {

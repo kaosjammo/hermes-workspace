@@ -1,10 +1,15 @@
 const compareText = (a, b) =>
   String(a ?? "").localeCompare(String(b ?? ""), undefined, { numeric: true });
 
+export function formulaError(record, columnId) {
+  const errors = record.formula_errors;
+  return errors && Object.hasOwn(errors, columnId) ? errors[columnId] : undefined;
+}
+
 export function tableRows(
   records,
   columns,
-  { sort = "", direction = "asc", filter = "" } = {},
+  { sort = "", sortByTitle = sort === "title", direction = "asc", filter = "" } = {},
 ) {
   const needle = filter.toLocaleLowerCase();
   const result = records.filter((r) =>
@@ -14,19 +19,19 @@ export function tableRows(
         .includes(needle),
     ),
   );
-  const column = columns.find((c) => c.id === sort);
-  if (sort)
+  const column = sortByTitle ? undefined : columns.find((c) => c.id === sort);
+  if (sort || sortByTitle)
     result.sort((a, b) => {
-      const av = sort === "title" ? a.title : a.properties?.[sort];
-      const bv = sort === "title" ? b.title : b.properties?.[sort];
+      const av = sortByTitle ? a.title : a.properties?.[sort];
+      const bv = sortByTitle ? b.title : b.properties?.[sort];
       const order = direction === "desc" ? -1 : 1;
       if (column?.type === "formula") {
         const aNumber = Number.isFinite(av);
         const bNumber = Number.isFinite(bv);
         const aUnavailable =
-          av == null || (typeof av === "number" && !aNumber) || Boolean(a.formula_errors?.[sort]);
+          av == null || (typeof av === "number" && !aNumber) || Boolean(formulaError(a, sort));
         const bUnavailable =
-          bv == null || (typeof bv === "number" && !bNumber) || Boolean(b.formula_errors?.[sort]);
+          bv == null || (typeof bv === "number" && !bNumber) || Boolean(formulaError(b, sort));
         // Keep result types and unavailable values grouped in either direction.
         if (aUnavailable || bUnavailable) return Number(aUnavailable) - Number(bUnavailable);
         if (aNumber !== bNumber) return aNumber ? -1 : 1;
