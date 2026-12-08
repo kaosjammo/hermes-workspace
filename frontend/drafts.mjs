@@ -37,25 +37,28 @@ export class DraftRepository {
   }
   listContent(scopeId) {
     const prefix = this.contentPrefix(scopeId);
-    const sdk = this.sdkOwners(prefix).flatMap(owner => {
+    const sdk = new Map(this.sdkOwners(prefix).flatMap(owner => {
       const entry = this.storage.get(`${prefix}${owner}:sdk-record`, null);
-      return entry?.version === 2 && entry.owner === owner ? [entry] : [];
-    });
+      return entry?.version === 2 && entry.owner === owner ? [[owner, entry]] : [];
+    }));
+    const records = [...sdk.values()].filter(entry => !entry.retired);
     let local;
-    try { local = window.localStorage; } catch { return sdk; }
-    return [...sdk, ...Object.keys(local).filter(key => key.startsWith(prefix)).flatMap(key => {
+    try { local = window.localStorage; } catch { return records; }
+    return [...records, ...Object.keys(local).filter(key => key.startsWith(prefix)).flatMap(key => {
       try {
         const entry = JSON.parse(local.getItem(key));
         return entry?.version === 2 && typeof entry.item_id === "string" &&
           typeof entry.token === "string" && typeof entry.html === "string" &&
-          key === prefix + entry.owner ? [entry] : [];
+          key === prefix + entry.owner && !sdk.has(entry.owner) ? [entry] : [];
       } catch {
         return [];
       }
     })];
   }
   available(scopeId, entry, owner) {
-    if (entry.version !== 2 || entry.owner === owner) return true;
+    if (entry.version !== 2)
+      return !liveEditors.has(this.contentPrefix(scopeId) + entry.token);
+    if (entry.owner === owner) return true;
     const slot = this.contentPrefix(scopeId) + entry.owner;
     const lease = entry.storage_kind === "sdk" ? this.storage.get(`${slot}:sdk-active`, 0)
       : Number(window.localStorage.getItem(`${slot}:active`));
@@ -98,7 +101,13 @@ export class DraftRepository {
       try { window.localStorage.setItem(`${slot}:active`, String(expires)); } catch {}
       if (this.storage.get(sdkSlot, null)) this.storage.set(sdkLease, expires);
     };
-    let deactivate, lockVerified = false;
+    let deactivate, lockVerified = false, claimedDraft;
+    const releaseClaim = () => {
+      if (!claimedDraft) return;
+      liveEditors.delete(claimedDraft.key);
+      claimedDraft.done();
+      claimedDraft = undefined;
+    };
     const markLock = verified => {
       lockVerified = verified;
       const sdkEntry = this.storage.get(sdkSlot, null);
@@ -132,7 +141,19 @@ export class DraftRepository {
       }).catch(() => {});
     };
     const remove = entry => {
-      if (entry.storage_kind === "sdk") this.storage.remove(`${prefix}${entry.owner}:sdk-record`);
+      if (entry.storage_kind === "sdk") {
+        const browserKey = prefix + entry.owner;
+        const sdkKey = `${browserKey}:sdk-record`;
+        try {
+          window.localStorage.removeItem(browserKey);
+          if (window.localStorage.getItem(browserKey) !== null) throw new Error("Browser record remains.");
+          this.storage.remove(sdkKey);
+        } catch {
+          // An older browser copy can reappear when access returns. Retire it
+          // without keeping the acknowledged draft text in SDK storage.
+          this.storage.set(sdkKey, { version: 2, owner: entry.owner, retired: true });
+        }
+      }
       else if (entry.version === 2) window.localStorage.removeItem(prefix + entry.owner);
       else this.storage.set(this.key(scopeId),
         this.listLegacy(scopeId, "content").filter(old => old.token !== entry.token));
@@ -141,6 +162,7 @@ export class DraftRepository {
       if (!token) return change();
       const entry = entries().find(draft => draft.token === token);
       if (!entry) throw new Error("This recovery draft changed. Reopen the page to review it.");
+      if (claimedDraft?.entry.token === token) return change(entry, true);
       const key = prefix + (entry.owner ?? entry.token);
       if (!this.available(scopeId, entry, owner)) throw new Error("This draft is open in another editor.");
       const apply = (canRemove = true) => {
@@ -149,11 +171,23 @@ export class DraftRepository {
         return change(entry, canRemove);
       };
       if (entry.owner === owner) return apply();
-      if (!window.navigator.locks) return apply(entry.version !== 2 || releasedEditors.has(key));
+      const hold = entry => new Promise(done => {
+        liveEditors.add(key);
+        claimedDraft = { entry, key, done };
+      });
+      if (!window.navigator.locks) {
+        const result = apply(entry.version !== 2 || releasedEditors.has(key));
+        if (result?.token === token) void hold(result);
+        return result;
+      }
       if (entry.version === 2 && !entry.lock_verified) return apply(false);
-      return window.navigator.locks.request(key, { ifAvailable: true }, lock => {
-        if (!lock) throw new Error("This draft is open in another editor.");
-        return apply();
+      return new Promise((resolve, reject) => {
+        window.navigator.locks.request(key, { ifAvailable: true }, lock => {
+          if (!lock) throw new Error("This draft is open in another editor.");
+          const result = apply();
+          resolve(result);
+          if (result?.token === token) return hold(result);
+        }).catch(reject);
       });
     };
     const put = (html, baseHtml, baseEpoch) => {
@@ -166,6 +200,10 @@ export class DraftRepository {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
           if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
+          if (claimedDraft) {
+            remove(claimedDraft.entry);
+            releaseClaim();
+          }
           return entry;
         }
       } catch {}
@@ -175,6 +213,10 @@ export class DraftRepository {
       this.storage.set(sdkSlot, fallback);
       if (this.storage.get(sdkSlot, null)?.token !== entry.token)
         throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
+      if (claimedDraft) {
+        remove(claimedDraft.entry);
+        releaseClaim();
+      }
       return fallback;
     };
     return {
@@ -189,7 +231,7 @@ export class DraftRepository {
       prepare,
       put,
       renew,
-      release: () => deactivate?.(),
+      release: () => { releaseClaim(); deactivate?.(); },
       recover: (token, html, baseHtml, baseEpoch) => {
         activate();
         return withDraft(token, (entry, canRemove) => {
@@ -198,8 +240,9 @@ export class DraftRepository {
           try {
             retained = put(html, baseHtml, baseEpoch);
           } catch (error) {
-            // The old SDK record stays recoverable until a save is acknowledged.
-            if (entry?.version === 1) return entry;
+            // The original record stays put when a second copy cannot fit.
+            // Hold its lock until the guarded save acknowledges this draft.
+            if (entry) return canRemove ? entry : { ...entry, token: undefined };
             throw error;
           }
           if (entry && entry.owner !== owner && canRemove) remove(entry);
@@ -207,8 +250,16 @@ export class DraftRepository {
         });
       },
       acknowledge: token => {
+        if (claimedDraft && claimedDraft.entry.token === token) {
+          remove(claimedDraft.entry);
+          releaseClaim();
+          return;
+        }
         const legacy = this.listLegacy(scopeId, "content").find(entry => entry.item_id === itemId && entry.token === token);
-        if (legacy) return remove(legacy);
+        if (legacy) {
+          remove(legacy);
+          return;
+        }
         const sdk = this.storage.get(sdkSlot, null);
         if (sdk?.token === token) return remove(sdk);
         if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
@@ -217,6 +268,7 @@ export class DraftRepository {
       discard: token => withDraft(token, (entry, canRemove) => {
         if (entry && !canRemove) throw new Error("Discard this draft from the original editor.");
         if (entry) remove(entry);
+        if (claimedDraft?.entry.token === token) releaseClaim();
       }),
     };
   }

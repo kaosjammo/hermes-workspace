@@ -394,6 +394,52 @@ test("new SDK fallback drafts survive reload and remain independent of another e
   }
 });
 
+test("a legacy draft remains owned when storage is too full to allocate a new record", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "full-storage");
+  const key = repository.key("scope");
+  const entry = { version: 1, connection_id: "local", profile: "full-storage", scope_id: "scope",
+    item_id: "page", html: "<p>Draft</p>", base_html: "<p>Original</p>", token: "legacy" };
+  sdk.set(key, [entry]);
+  sdk.set = () => { throw new Error("Storage full"); };
+  const editor = repository.bind("scope", "page"), peer = repository.bind("scope", "page");
+  const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", { configurable: true,
+    get() { throw new window.DOMException("Storage full", "QuotaExceededError"); } });
+  try {
+    assert.deepEqual(await editor.recover(entry.token, entry.html, entry.base_html), entry);
+    assert.equal(peer.read(), null);
+    await assert.rejects(peer.discard(entry.token), /open in another editor/);
+    editor.release();
+    assert.deepEqual(peer.read(), entry);
+  } finally {
+    editor.release();
+    Object.defineProperty(window, "localStorage", previous);
+  }
+});
+
+test("a reopened browser draft can be acknowledged without allocating a second copy", async () => {
+  const sdk = storage();
+  const repository = new DraftRepository(sdk, "local", "quota-recovery");
+  const first = repository.bind("scope", "page"), recovering = repository.bind("scope", "page");
+  const peer = repository.bind("scope", "page");
+  const draft = first.put("Existing draft", "Original");
+  first.release();
+  sdk.set = () => { throw new Error("Storage full"); };
+  const setItem = window.Storage.prototype.setItem;
+  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  try {
+    assert.deepEqual(await recovering.recover(draft.token, draft.html, draft.base_html), draft);
+    assert.equal(peer.read(), null);
+    await assert.rejects(peer.discard(draft.token), /open in another editor/);
+    recovering.acknowledge(draft.token);
+    assert.equal(peer.read(), null);
+  } finally {
+    recovering.release();
+    window.Storage.prototype.setItem = setItem;
+  }
+});
+
 test("an SDK backed by the same browser storage cannot clear its editor's browser record", () => {
   const sdk = {
     get: (key, fallback) => JSON.parse(window.localStorage.getItem(key)) ?? fallback,
@@ -406,6 +452,23 @@ test("an SDK backed by the same browser storage cannot clear its editor's browse
   const retained = first.put("Draft", "Original");
   first.release();
   assert.deepEqual(second.read(), retained);
+});
+
+test("acknowledging a fallback save retires the older browser draft when access returns", () => {
+  const repository = new DraftRepository(storage(), "local", "storage-failover");
+  const first = repository.bind("scope", "page"), second = repository.bind("scope", "page");
+  const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
+  first.put("Older browser draft", "Original");
+  Object.defineProperty(window, "localStorage", { configurable: true,
+    get() { throw new window.DOMException("Storage denied", "SecurityError"); } });
+  try {
+    const saved = first.put("Latest SDK draft", "Original");
+    first.acknowledge(saved.token);
+  } finally {
+    Object.defineProperty(window, "localStorage", previous);
+    first.release();
+  }
+  assert.equal(second.read(), null);
 });
 
 test("opening another editor during a live save leaves its draft with the original editor", async () => {
