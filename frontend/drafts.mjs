@@ -1,6 +1,17 @@
 const draftLeaseMs = 120_000;
 const liveEditors = new Set();
 const releasedEditors = new Set();
+const pendingAcknowledgements = new Map();
+
+function retryAcknowledgements(prefix) {
+  for (const [key, clean] of pendingAcknowledgements) {
+    if (!key.startsWith(prefix)) continue;
+    try {
+      clean();
+      pendingAcknowledgements.delete(key);
+    } catch {}
+  }
+}
 
 /** Recovery buffers only. The server remains authoritative; opening never writes a draft. */
 export class DraftRepository {
@@ -68,16 +79,21 @@ export class DraftRepository {
     const legacy = this.listLegacy(scopeId, field);
     if (field !== "content") return legacy;
     try {
-      return [...legacy, ...this.listContent(scopeId).filter(entry => this.available(scopeId, entry))];
+      return this.contentEntries(scopeId).filter(entry => this.available(scopeId, entry));
     } catch {
       return legacy;
     }
   }
+  contentEntries(scopeId) {
+    const prefix = this.contentPrefix(scopeId);
+    retryAcknowledgements(prefix);
+    return [...this.listLegacy(scopeId, "content"), ...this.listContent(scopeId)]
+      .filter(entry => !pendingAcknowledgements.has(prefix + entry.token));
+  }
   bindContent(scopeId, itemId) {
     const prefix = this.contentPrefix(scopeId), owner = crypto.randomUUID(), slot = prefix + owner;
     const sdkSlot = `${slot}:sdk-record`, sdkLease = `${slot}:sdk-active`;
-    const entries = () => [...this.listLegacy(scopeId, "content"), ...this.listContent(scopeId)]
-      .filter(entry => entry.item_id === itemId);
+    const entries = () => this.contentEntries(scopeId).filter(entry => entry.item_id === itemId);
     const registerSdkOwner = () => {
       const owners = this.sdkOwners(prefix);
       if (!owners.includes(owner)) this.storage.set(`${prefix}sdk-directory`, [...owners, owner]);
@@ -96,6 +112,7 @@ export class DraftRepository {
       }
     };
     const renew = () => {
+      retryAcknowledgements(prefix);
       activate();
       const expires = Date.now() + draftLeaseMs;
       try { window.localStorage.setItem(`${slot}:active`, String(expires)); } catch {}
@@ -192,6 +209,24 @@ export class DraftRepository {
     };
     const put = (html, baseHtml, baseEpoch) => {
       renew();
+      if (claimedDraft) {
+        const previous = claimedDraft.entry;
+        const entry = { ...previous, html, base_html: baseHtml,
+          ...(baseEpoch === undefined ? {} : { base_epoch: baseEpoch }),
+          updated_at: new Date().toISOString() };
+        if (previous.version === 1) {
+          this.storage.set(this.key(scopeId), this.listLegacy(scopeId, "content")
+            .map(old => old.token === previous.token ? entry : old));
+        } else if (previous.storage_kind === "sdk") {
+          this.storage.set(`${prefix}${previous.owner}:sdk-record`, entry);
+        } else {
+          window.localStorage.setItem(prefix + previous.owner, JSON.stringify(entry));
+        }
+        if (entries().find(candidate => candidate.token === entry.token)?.html !== html)
+          throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
+        claimedDraft.entry = entry;
+        return entry;
+      }
       const entry = { version: 2, item_id: itemId, owner, html, base_html: baseHtml,
         lock_verified: lockVerified,
         ...(baseEpoch === undefined ? {} : { base_epoch: baseEpoch }),
@@ -200,10 +235,6 @@ export class DraftRepository {
         window.localStorage.setItem(slot, JSON.stringify(entry));
         if (JSON.parse(window.localStorage.getItem(slot))?.token === entry.token) {
           if (this.storage.get(sdkSlot, null)) this.storage.remove(sdkSlot);
-          if (claimedDraft) {
-            remove(claimedDraft.entry);
-            releaseClaim();
-          }
           return entry;
         }
       } catch {}
@@ -213,10 +244,6 @@ export class DraftRepository {
       this.storage.set(sdkSlot, fallback);
       if (this.storage.get(sdkSlot, null)?.token !== entry.token)
         throw new Error("Draft recovery could not be retained. Copy the text before leaving this page.");
-      if (claimedDraft) {
-        remove(claimedDraft.entry);
-        releaseClaim();
-      }
       return fallback;
     };
     return {
@@ -225,7 +252,8 @@ export class DraftRepository {
           return entries().filter(entry => this.available(scopeId, entry, owner))
             .sort((a, b) => b.updated_at?.localeCompare(a.updated_at ?? "") || 0)[0] ?? null;
         } catch {
-          return this.listLegacy(scopeId, "content").findLast(entry => entry.item_id === itemId) ?? null;
+          return this.listLegacy(scopeId, "content").findLast(entry =>
+            entry.item_id === itemId && !pendingAcknowledgements.has(prefix + entry.token)) ?? null;
         }
       },
       prepare,
@@ -245,25 +273,35 @@ export class DraftRepository {
             if (entry) return canRemove ? entry : { ...entry, token: undefined };
             throw error;
           }
-          if (entry && entry.owner !== owner && canRemove) remove(entry);
+          if (entry && entry.owner !== owner && retained.token !== entry.token && canRemove) remove(entry);
           return retained;
         });
       },
       acknowledge: token => {
-        if (claimedDraft && claimedDraft.entry.token === token) {
-          remove(claimedDraft.entry);
-          releaseClaim();
-          return;
+        if (!token) return;
+        const adopted = claimedDraft?.entry.token === token ? claimedDraft.entry : null;
+        const matches = entry => entry?.token === token && (!adopted ||
+          (entry.updated_at === adopted.updated_at && entry.html === adopted.html && entry.base_html === adopted.base_html));
+        const clean = () => {
+          if (adopted?.version === 1) {
+            if (this.listLegacy(scopeId, "content").some(matches)) remove(adopted);
+            return;
+          }
+          const browserKey = adopted ? prefix + adopted.owner : slot;
+          const sdk = this.storage.get(`${browserKey}:sdk-record`, null);
+          if (matches(sdk)) return remove(sdk);
+          if (matches(JSON.parse(window.localStorage.getItem(browserKey))))
+            window.localStorage.removeItem(browserKey);
+        };
+        try {
+          clean();
+        } catch {
+          // Store acknowledgement is independent of temporary recovery-storage
+          // access. Retry exact-token cleanup when this source is used again.
+          pendingAcknowledgements.set(prefix + token, clean);
+        } finally {
+          if (adopted) releaseClaim();
         }
-        const legacy = this.listLegacy(scopeId, "content").find(entry => entry.item_id === itemId && entry.token === token);
-        if (legacy) {
-          remove(legacy);
-          return;
-        }
-        const sdk = this.storage.get(sdkSlot, null);
-        if (sdk?.token === token) return remove(sdk);
-        if (JSON.parse(window.localStorage.getItem(slot))?.token === token)
-          window.localStorage.removeItem(slot);
       },
       discard: token => withDraft(token, (entry, canRemove) => {
         if (entry && !canRemove) throw new Error("Discard this draft from the original editor.");

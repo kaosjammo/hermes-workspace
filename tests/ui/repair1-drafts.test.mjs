@@ -427,17 +427,43 @@ test("a reopened browser draft can be acknowledged without allocating a second c
   first.release();
   sdk.set = () => { throw new Error("Storage full"); };
   const setItem = window.Storage.prototype.setItem;
-  window.Storage.prototype.setItem = () => { throw new window.DOMException("Storage full", "QuotaExceededError"); };
+  window.Storage.prototype.setItem = function (key, value) {
+    if (this.getItem(key) === null) throw new window.DOMException("Storage full", "QuotaExceededError");
+    return setItem.call(this, key, value);
+  };
   try {
     assert.deepEqual(await recovering.recover(draft.token, draft.html, draft.base_html), draft);
     assert.equal(peer.read(), null);
     await assert.rejects(peer.discard(draft.token), /open in another editor/);
-    recovering.acknowledge(draft.token);
+    const modified = recovering.put("Newer", "Original");
+    recovering.release();
+    assert.deepEqual(peer.read(), modified);
+    await peer.recover(modified.token, modified.html, modified.base_html);
+    peer.acknowledge(modified.token);
     assert.equal(peer.read(), null);
   } finally {
     recovering.release();
+    peer.release();
     window.Storage.prototype.setItem = setItem;
   }
+});
+
+test("acknowledgement waits for temporary storage access without exposing the saved draft again", () => {
+  const repository = new DraftRepository(storage(), "local", "ack-retry");
+  const first = repository.bind("scope", "page"), second = repository.bind("scope", "page");
+  const token = first.put("Saved draft", "Original").token;
+  const previous = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", { configurable: true,
+    get() { throw new window.DOMException("Storage denied", "SecurityError"); } });
+  try {
+    assert.doesNotThrow(() => first.acknowledge(token));
+    first.release();
+  } finally {
+    Object.defineProperty(window, "localStorage", previous);
+  }
+  assert.equal(second.read(), null);
+  assert.equal(Object.keys(window.localStorage)
+    .some(key => window.localStorage.getItem(key)?.includes(token)), false);
 });
 
 test("an SDK backed by the same browser storage cannot clear its editor's browser record", () => {
