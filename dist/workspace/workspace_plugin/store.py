@@ -396,6 +396,7 @@ class Store:
                     item['content_revision'] = revisions[item['id']]
             if include_identity:
                 result['identity'] = self._identity_view(state,human_actor)
+                result['dataset_epoch'] = state['_section_epoch']
             if parent is None:
                 conn.commit()
             return result
@@ -792,7 +793,7 @@ class Store:
         state['items'].append(item)
         return item
 
-    def _patch(self, state, item, patch, token=None):
+    def _patch(self, state, item, patch, token=None, expected_content=None):
         _keys(patch, {'title','content','parent_id','properties','columns'})
         self._unlocked(state,[item['id']],token)
         if 'title' in patch:
@@ -800,7 +801,13 @@ class Store:
         if 'content' in patch:
             if item['kind'] == 'folder':
                 raise StoreError('Folders have no document content')
-            item['content'] = _content(patch['content'])
+            content = _content(patch['content'])
+            if expected_content is not None:
+                if item['content'] == content:
+                    return item
+                if item['content'] != expected_content:
+                    raise StoreError('The saved page changed while you were editing.', 409)
+            item['content'] = content
         if 'parent_id' in patch:
             if item['kind'] == 'record':
                 raise StoreError('Record database ownership is immutable')
@@ -1156,7 +1163,9 @@ class Store:
         fields = {
             'set_username':({'name'},{'name'}),
             'create_item':({'kind','title','parent_id','database_id','content','properties'},{'kind','title'}),
-            'update_item':({'id','patch'},{'id','patch'}), 'open_item':({'id'},{'id'}),
+            'update_item':({'id','patch','expected_content','expected_dataset_epoch'},{'id','patch'}),
+            'check_page_content':({'id','content','expected_dataset_epoch'},{'id','content'}),
+            'open_item':({'id'},{'id'}),
             'reorder_item':({'id','target_id','position'},{'id','target_id','position'}),
             'trash':({'id'},{'id'}), 'restore':({'id'},{'id'}), 'purge':({'id'},{'id'}),
             'add_comment':({'item_id','text','anchor','target_item_ids'},{'item_id','text'}),
@@ -1176,6 +1185,15 @@ class Store:
         if op not in fields:
             raise StoreError('Unknown Workspace operation')
         _keys(payload,*fields[op])
+        expected_content = None
+        if 'expected_content' in payload:
+            _keys(payload['patch'], {'content'}, {'content'})
+            expected_content = _text(payload['expected_content'], 'expected content', MAX_CONTENT, empty=True)
+        expected_dataset = payload.get('expected_dataset_epoch')
+        if 'expected_dataset_epoch' in payload:
+            _identifier(expected_dataset, 'dataset epoch')
+            if op == 'update_item' and expected_content is None:
+                raise StoreError('A dataset-guarded page save requires expected content')
         if op == 'reorder_item':
             if type(revision) is not int or revision < 0:
                 raise StoreError('Navigation reordering requires the captured Workspace revision', 409)
@@ -1196,6 +1214,12 @@ class Store:
             return [item for item in snapshot['items'] if item['deleted_at'] is None and item['kind'] != 'folder' and query in (item['title'] + ' ' + _plain(item['content']) + ' ' + ' '.join(v for v in item['properties'].values() if isinstance(v,str))).casefold()][:200]
 
         def action(state):
+            if expected_dataset is not None and expected_dataset != state['_section_epoch']:
+                raise StoreError('The Workspace dataset was replaced.', 409)
+            if op == 'check_page_content':
+                item = self._item(state, payload['id'], active=True)
+                return {'matches': item['content'] == _content(payload['content']),
+                        'content': item['content']}
             if op == 'set_username':
                 from .identity import username
                 if type(revision) is not int:
@@ -1229,7 +1253,7 @@ class Store:
                     state['recents'] = state['recents'][:100]
                     return item
                 if op == 'update_item':
-                    return self._patch(state,item,payload['patch'])
+                    return self._patch(state,item,payload['patch'],expected_content=expected_content)
                 if op == 'set_columns':
                     return self._set_columns(state,item,payload['columns'])
                 self._unlocked(state,[item['id']])
@@ -1380,7 +1404,9 @@ class Store:
                 row['properties'] = compatible
                 row['updated_at'] = _now()
             return item
-        return self._transaction(action,revision)
+        if op == 'check_page_content':
+            return self._transaction(action,skip_unchanged=True)
+        return self._transaction(action,revision,skip_unchanged=expected_content is not None)
 
     def _targets(self, state, targets, active=False):
         if not isinstance(targets,list) or len(targets)>MAX_ITEMS or not all(isinstance(x,str) for x in targets) or len(set(targets))!=len(targets):
@@ -1799,15 +1825,18 @@ class Store:
         return self._transaction(action,expected_revision)
 
     def restore_snapshot(self, snapshot, expected_revision=None):
-        if not isinstance(snapshot,dict) or set(snapshot)-set(CATEGORIES)-{'revision','scope_id','identity'} or set(CATEGORIES)-set(snapshot):
+        if not isinstance(snapshot,dict) or set(snapshot)-set(CATEGORIES)-{'revision','scope_id','identity','dataset_epoch'} or set(CATEGORIES)-set(snapshot):
             raise StoreError('Backup must contain the complete v1 snapshot arrays')
         if len(_json({k:v for k,v in snapshot.items() if k!='scope_id'}).encode())>MAX_STATE:
             raise StoreError('Backup exceeds Workspace storage limit')
         if type(snapshot.get('revision')) is not int or snapshot['revision']<0:
             raise StoreError('Backup revision must be a nonnegative integer')
+        if 'dataset_epoch' in snapshot:
+            _identifier(snapshot['dataset_epoch'], 'dataset epoch')
         restored = copy.deepcopy(snapshot)
         restored.pop('scope_id',None)
         restored.pop('identity',None)
+        restored.pop('dataset_epoch',None)
         restored['revision'] = 0
         restored['_locks'] = {}
         if isinstance(restored.get('recents'),list):
@@ -2339,15 +2368,18 @@ def validate_backup_snapshot(snapshot):
     Derived public projections are removed; scope_id remains inert provenance.
     Lifecycle refusal/detachment and archive framing belong to interchange.
     """
-    _keys(snapshot,set(CATEGORIES)|{'revision','scope_id','identity'},set(CATEGORIES)|{'revision'})
+    _keys(snapshot,set(CATEGORIES)|{'revision','scope_id','identity','dataset_epoch'},set(CATEGORIES)|{'revision'})
     if type(snapshot['revision']) is not int or snapshot['revision']<0:
         raise StoreError('Backup revision must be a nonnegative integer')
     if 'scope_id' in snapshot:
         _identifier(snapshot['scope_id'],'scope_id')
+    if 'dataset_epoch' in snapshot:
+        _identifier(snapshot['dataset_epoch'],'dataset epoch')
     if len(_json({k:v for k,v in snapshot.items() if k!='scope_id'}).encode('utf-8'))>MAX_STATE:
         raise StoreError('Backup exceeds Workspace storage limit')
     state = copy.deepcopy(snapshot)
     state.pop('identity',None)
+    state.pop('dataset_epoch',None)
     state['_locks'] = {}
     try:
         # No __init__: these graph methods depend only on their explicit state.

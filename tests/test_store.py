@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from workspace_plugin.store import Store, StoreError
+from workspace_plugin.store import Store, StoreError, validate_backup_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = fixture_root('store/tmp')
@@ -124,6 +124,63 @@ class StoreTests(unittest.TestCase):
         self.store.finish_run(run['id'], 'cancelled')
         self.op('update_item', id=page['id'], patch={'content':'<p>gone</p>'})
         self.assertTrue(all(x['anchor_status']=='detached' for x in self.store.snapshot()['comments']))
+
+    def test_page_content_preimage_survives_workspace_polling_and_retry(self):
+        original = self.page(content='<p>Original</p>')
+        page_id = original['id']
+        other_view = Store(self.home)
+        first_save = self.op('update_item', id=page_id, patch={'content': '<p>First view</p>'},
+                             expected_content=original['content'])
+        polled = other_view.snapshot()
+        with self.assertRaises(StoreError) as conflict:
+            other_view.execute('update_item', {
+                'id': page_id, 'patch': {'content': '<p>Older draft</p>'},
+                'expected_content': original['content'], 'expected_revision': polled['revision'],
+            })
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(other_view.snapshot(), polled)
+
+        self.page(title='Unrelated change')
+        revision = self.store.snapshot()['revision']
+        result = other_view.execute('update_item', {
+            'id': page_id, 'patch': {'content': '<p>Reviewed replacement</p>'},
+            'expected_content': first_save['content'], 'expected_revision': revision,
+        })
+        self.assertEqual(result['content'], '<p>Reviewed replacement</p>')
+        revision = self.store.snapshot()['revision']
+        other_view.execute('update_item', {
+            'id': page_id, 'patch': {'content': result['content']},
+            'expected_content': first_save['content'], 'expected_revision': revision,
+        })
+        self.assertEqual(self.store.snapshot()['revision'], revision)
+
+        self.op('add_comment', item_id=page_id, text='Synthetic active run')
+        run = self.store.begin_run(page_id, 'native-session')
+        with self.assertRaisesRegex(StoreError, 'active run'):
+            other_view.execute('update_item', {
+                'id': page_id, 'patch': {'content': result['content']},
+                'expected_content': first_save['content'],
+            })
+        self.store.finish_run(run['id'], 'cancelled')
+        self.assertEqual(self.item(page_id)['content'], result['content'])
+
+    def test_content_check_and_save_use_dataset_epoch_even_when_restore_preserves_id_and_body(self):
+        page = self.page(content='<p>Original</p>')
+        snapshot = self.store.snapshot(include_identity=True)
+        epoch = snapshot['dataset_epoch']
+        self.assertNotIn('dataset_epoch', validate_backup_snapshot(snapshot))
+        self.store.restore_snapshot(snapshot)
+        restored = self.store.snapshot(include_identity=True)
+        self.assertEqual(restored['scope_id'], snapshot['scope_id'])
+        self.assertNotEqual(restored['dataset_epoch'], epoch)
+        with self.assertRaisesRegex(StoreError, 'dataset was replaced'):
+            self.op('update_item', id=page['id'], patch={'content': '<p>Stale draft</p>'},
+                    expected_content=page['content'], expected_dataset_epoch=epoch,
+                    expected_revision=restored['revision'])
+        check = self.op('check_page_content', id=page['id'], content='<p>Original<!-- dropped --></p>',
+                        expected_dataset_epoch=restored['dataset_epoch'], expected_revision=snapshot['revision'])
+        self.assertEqual(check, {'matches': True, 'content': page['content']})
+        self.assertEqual(self.store.snapshot(include_identity=True), restored)
 
     def test_trash_restore_purge_and_nested_groups(self):
         folder = self.op('create_item', kind='folder', title='Folder')

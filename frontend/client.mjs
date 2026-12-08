@@ -5,6 +5,12 @@ export class StaleWorkspaceError extends Error {
     this.name = "StaleWorkspaceError";
   }
 }
+export class ContentConflictError extends Error {
+  constructor() {
+    super("The saved page changed while you were editing.");
+    this.name = "ContentConflictError";
+  }
+}
 export class WorkspaceClient {
   constructor(ctx, readOwner) {
     this.ctx = ctx;
@@ -46,7 +52,8 @@ export class WorkspaceClient {
       state.revision < this.value.revision
     )
       return;
-    if (this.value?.scope_id !== state.scope_id) this.scopeVersion++;
+    if (this.value?.scope_id !== state.scope_id || this.value?.dataset_epoch !== state.dataset_epoch)
+      this.scopeVersion++;
     this.value = state.identity || this.value?.scope_id !== state.scope_id
       ? state : {...state, identity:this.value?.identity};
     for (const fn of this.listeners) fn();
@@ -160,6 +167,37 @@ export class WorkspaceClient {
     const result = this.queue.then(invoke);
     this.queue = result.catch(() => {});
     return result;
+  }
+  async savePageContent(itemId, html, baseContent, { scope, generation }) {
+    const assertSource = () => {
+      this.assertScope(scope);
+      if (generation !== this.scopeVersion) throw new StaleWorkspaceError();
+    };
+    assertSource();
+    const epoch = this.value.dataset_epoch === undefined ? {} : { expected_dataset_epoch: this.value.dataset_epoch };
+    try {
+      const result = await this.command("update_item", {
+        id: itemId, patch: { content: html }, expected_content: baseContent, ...epoch,
+      });
+      assertSource();
+      return result;
+    } catch (error) {
+      assertSource();
+      // Resolve a lost reply against fresh, Store-canonical content. A failed
+      // check cannot acknowledge the draft or turn the error into a conflict.
+      let check;
+      try {
+        check = await this.command("check_page_content", { id: itemId, content: html, ...epoch });
+      } catch {
+        assertSource();
+        throw error;
+      }
+      assertSource();
+      if (check?.matches === true && typeof check.content === "string") return check;
+      if (check?.matches === false && check.content !== baseContent)
+        throw new ContentConflictError();
+      throw error;
+    }
   }
   /** Interchange shares the same write queue, owner fence and response publication. */
   transfer(path, body) {

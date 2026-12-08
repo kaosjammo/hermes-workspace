@@ -175,6 +175,19 @@ class ApiTests(unittest.TestCase):
         invalid = self.client.post('/api/plugins/workspace/command', content=b'{', headers={'Content-Type': 'application/json'})
         self.assertEqual(invalid.status_code, 400)
 
+    def test_page_content_check_returns_current_canonical_content_without_writing(self):
+        page = self.command('create_item', {'kind': 'page', 'title': 'Autosave fixture',
+                                           'content': '<p>Winner</p>'}).json()
+        before = page['state']
+        payload = {'id': page['result']['id'], 'content': '<p>Winner<!-- ignored --></p>',
+                   'expected_dataset_epoch': before['dataset_epoch'], 'expected_revision': 0}
+        response = self.command('check_page_content', payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['result'], {'matches': True, 'content': '<p>Winner</p>'})
+        self.assertEqual(response.json()['state']['revision'], before['revision'])
+        stale = self.command('check_page_content', {**payload, 'expected_dataset_epoch': 'retired-epoch'})
+        self.assertEqual(stale.status_code, 409, stale.text)
+
     def test_lightweight_search_catalog_detail_history_and_legacy_contract(self):
         import dashboard.plugin_api as api
         store=api._module('store').Store(self.selected_home)

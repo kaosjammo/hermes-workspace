@@ -11,7 +11,9 @@ import {
   pasteBlockHTML,
 } from "./editor-commands.mjs";
 import { anchorRange, CommentHighlights } from "./comment-highlights.jsx";
+import { ContentConflictError } from "./client.mjs";
 import { itemLabel } from "./item-labels.mjs";
+import { RichPreview } from "./rich-preview.jsx";
 import {
   h,
   Action,
@@ -50,6 +52,7 @@ export function RichEditor({
   workspaceItems = [],
   onImage,
   draftBuffer = null,
+  datasetEpoch,
   comments = [],
   activeComment = null,
   hoveredComment = null,
@@ -59,22 +62,25 @@ export function RichEditor({
   onComment = () => {},
   registerFocus = () => {},
 }) {
-  const locked = authorityLocked || interactionBlocked;
+  const [draftReady, setDraftReady] = useState(!draftBuffer);
+  const locked = authorityLocked || interactionBlocked || !draftReady;
   const root = useRef(null),
     timer = useRef(null),
     draft = useRef(null),
+    baseContent = useRef(item.content ?? ""),
     saving = useRef(Promise.resolve()),
     latest = useRef({ item, locked, onSave, onText, onError });
   latest.current = {
     item,
     locked: authorityLocked,
-    interactionBlocked,
+    interactionBlocked: interactionBlocked || !draftReady,
     onSave,
     onText,
     onError,
   };
   const mounted = useRef(true),
     retained = useRef(null);
+  const draftWrite = useRef(null);
   const pendingSave = useRef(0),
     editRevision = useRef(0);
   const uploading = useRef(null),
@@ -108,8 +114,33 @@ export function RichEditor({
         Boolean(recoveryRef.current),
     );
   };
+  const retainDraft = (html) => {
+    const base = baseContent.current;
+    const remember = entry => { retained.current = entry ?? null; return retained.current; };
+    const failed = error => {
+      latest.current.onError(error);
+      return retained.current?.html === html ? retained.current : null;
+    };
+    const write = () => {
+      const result = draftBuffer?.put(html, base, datasetEpoch);
+      return result?.then ? result.then(remember) : remember(result);
+    };
+    try {
+      const result = draftWrite.current ? draftWrite.current.then(write) : write();
+      if (!result?.then) return result;
+      const pending = result.catch(failed).finally(() => {
+        if (draftWrite.current === pending) draftWrite.current = null;
+      });
+      draftWrite.current = pending;
+      return pending;
+    } catch (error) {
+      return failed(error);
+    }
+  };
   const flushContent = () => {
     clearTimeout(timer.current);
+    if (recoveryRef.current && !recoveryRef.current.token)
+      return Promise.reject(new Error("Copy the unsaved draft before leaving this page."));
     if (draft.current === null) return saving.current;
     if (recoveryRef.current)
       return Promise.reject(
@@ -130,24 +161,39 @@ export function RichEditor({
           throw new Error(
             "This page is read-only while Hermes is working. Your unsaved text remains in the editor.",
           );
-        await save(html);
+        return save(html, baseContent.current);
       })
       .then(
-        () => {
-          if (savedToken) draftBuffer?.acknowledge(savedToken);
-          if (
-            mounted.current &&
-            revision === editRevision.current &&
-            draft.current === null
-          )
-            setStatus("Saved");
-        },
-        (error) => {
+        async (result) => {
+          baseContent.current = result?.content ?? html;
           if (revision === editRevision.current) {
-            if (draft.current === null) draft.current = html;
+            const token = retained.current?.token ?? savedToken;
+            if (token) draftBuffer?.acknowledge(token);
+            retained.current = null;
+            if (mounted.current) setStatus("Saved");
+          } else {
+            const newerRevision = editRevision.current;
+            while (draftWrite.current) await draftWrite.current;
+            if (mounted.current && editRevision.current === newerRevision && retained.current &&
+                retained.current.base_html !== baseContent.current)
+              await retainDraft(retained.current.html);
+          }
+        },
+        async (error) => {
+          if (revision === editRevision.current) {
             if (mounted.current) {
               setStatus("Not saved");
               setSaveError(errorMessage(error));
+            }
+            if (error instanceof ContentConflictError && mounted.current) {
+              const conflict = await retainDraft(html) ?? { html, base_html: baseContent.current };
+              if (mounted.current && revision === editRevision.current) {
+                draft.current = null;
+                recoveryRef.current = conflict;
+                setRecovery(conflict);
+              }
+            } else if (draft.current === null) {
+              draft.current = html;
             }
           }
           throw new UnsavedEditError(
@@ -158,6 +204,7 @@ export function RichEditor({
       );
     const settled = promise.finally(() => {
       pendingSave.current--;
+      if (saving.current === settled && recoveryRef.current) saving.current = Promise.resolve();
     });
     saving.current = settled;
     settled.catch(() => {});
@@ -165,6 +212,7 @@ export function RichEditor({
   };
   const flush = async () => {
     if (uploading.current) await uploading.current;
+    while (draftWrite.current) await draftWrite.current;
     return flushContent();
   };
   useEffect(() => registerFlush(flush), [registerFlush, recovery]);
@@ -179,22 +227,51 @@ export function RichEditor({
       clearTimeout(timer.current);
     };
   }, []);
+  useEffect(() => {
+    if (!draftBuffer) return;
+    let current = true;
+    const ready = () => { if (current) setDraftReady(true); };
+    const failed = error => { if (current) { latest.current.onError(error); ready(); } };
+    try {
+      const pending = draftBuffer.prepare?.();
+      if (pending) pending.then(ready, failed);
+      else ready();
+    } catch (error) {
+      failed(error);
+    }
+    const renew = () => {
+      if (retained.current?.token) {
+        try { draftBuffer.renew?.(); } catch {}
+      }
+    };
+    const release = () => draftBuffer.release?.();
+    const resume = () => { draftBuffer.resume?.(); renew(); };
+    const heartbeat = setInterval(renew, 15_000);
+    window.addEventListener("pagehide", release);
+    window.addEventListener("pageshow", resume);
+    return () => {
+      current = false;
+      clearInterval(heartbeat);
+      window.removeEventListener("pagehide", release);
+      window.removeEventListener("pageshow", resume);
+      release();
+    };
+  }, [draftBuffer]);
   useLayoutEffect(() => {
     if (!root.current) return;
     const clean = sanitizeHTML(item.content);
     // Polling preserves local drafts; authoritative restores replace saved content even with focus.
-    if (
-      draft.current === null &&
-      pendingSave.current === 0 &&
-      editorHTML(root.current) !== clean
-    ) {
-      root.current.innerHTML = clean;
-      history.current.reset(root.current);
+    if (draft.current === null && pendingSave.current === 0) {
+      baseContent.current = item.content ?? "";
+      if (editorHTML(root.current) !== clean) {
+        root.current.innerHTML = clean;
+        history.current.reset(root.current);
+      }
     }
     decorate();
     if (history.current.index < 0) history.current.reset(root.current);
     onText(root.current.textContent);
-  }, [item.content, locked, attachments, recovery]);
+  }, [item.content, locked, attachments, recovery, status]);
   const changed = (_event, recordHistory = true) => {
     if (
       latest.current.locked ||
@@ -205,11 +282,7 @@ export function RichEditor({
     if (recordHistory) history.current.record(root.current);
     draft.current = editorHTML(root.current);
     editRevision.current++;
-    try {
-      retained.current = draftBuffer?.put(draft.current, item.content) ?? null;
-    } catch (error) {
-      latest.current.onError(error);
-    }
+    retainDraft(draft.current);
     decorate();
     latest.current.onText(root.current.textContent);
     setStatus("Unsaved changes");
@@ -699,6 +772,37 @@ export function RichEditor({
         ),
       ),
     );
+  const restoreDraft = async () => {
+    const clean = sanitizeHTML(recovery.html);
+    const expectedContent = item.content ?? "";
+    try {
+      retained.current = recovery.token
+        ? await draftBuffer?.recover(recovery.token, clean, expectedContent, datasetEpoch) ?? null
+        : null;
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    if (!mounted.current || !root.current) return;
+    root.current.innerHTML = clean;
+    baseContent.current = expectedContent;
+    recoveryRef.current = null;
+    setRecovery(null);
+    draft.current = editorHTML(root.current);
+    editRevision.current++;
+    decorate();
+    history.current.reset(root.current);
+    onText(root.current.textContent);
+    setStatus("Unsaved recovered draft");
+    setSaveError("");
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => void flush().catch(onError), 650);
+    root.current.focus();
+  };
+  const savedContent = item.content ?? "";
+  const replaceSaved = recovery && recovery.html !== savedContent &&
+    (recovery.base_html !== savedContent ||
+      (recovery.base_epoch !== undefined && recovery.base_epoch !== datasetEpoch));
   return h(
     "section",
     { className: "ws-rich-editor", "aria-label": "Visual editor" },
@@ -710,46 +814,33 @@ export function RichEditor({
         h(
           "span",
           null,
-          "Recoverable draft retained for this source. Recovering replaces the editor text and autosaves it. ",
-          recovery.base_html !== item.content
-            ? "The saved page has also changed; review before recovering."
-            : "",
+          replaceSaved
+            ? "The saved page changed. Review your draft before replacing the saved content."
+            : "Recoverable draft retained for this source.",
         ),
+        replaceSaved
+          ? h("details", null,
+              h("summary", null, "Review draft"),
+              h(RichPreview, { label: "Unsaved draft", html: recovery.html, attachments }),
+              h(Action, { disabled: locked, onClick: restoreDraft }, "Replace saved content"))
+          : h(Action, { disabled: locked, onClick: restoreDraft }, "Recover draft"),
         h(
           Action,
           {
-            disabled: locked,
-            onClick: () => {
-              root.current.innerHTML = sanitizeHTML(recovery.html);
-              recoveryRef.current = null;
-              setRecovery(null);
-              draft.current = editorHTML(root.current);
-              editRevision.current++;
-              decorate();
-              history.current.reset(root.current);
+            onClick: async () => {
               try {
-                retained.current =
-                  draftBuffer?.put(draft.current, item.content) ?? null;
+                if (recovery.token) await draftBuffer?.discard(recovery.token);
               } catch (error) {
                 onError(error);
+                return;
               }
-              onText(root.current.textContent);
-              setStatus("Unsaved recovered draft");
-              clearTimeout(timer.current);
-              timer.current = setTimeout(
-                () => void flush().catch(onError),
-                650,
-              );
-            },
-          },
-          "Recover draft",
-        ),
-        h(
-          Action,
-          {
-            onClick: () => {
-              draftBuffer?.discard();
+              if (!mounted.current || !root.current) return;
+              retained.current = null;
+              recoveryRef.current = null;
               setRecovery(null);
+              setStatus("Saved");
+              setSaveError("");
+              root.current.focus();
             },
           },
           "Discard retained draft",
@@ -1064,7 +1155,7 @@ export function RichEditor({
             "Unsaved changes": "Unsaved content",
             "Unsaved recovered draft": "Unsaved recovered content",
           }[status] ?? status),
-      status === "Not saved" &&
+      status === "Not saved" && !recovery &&
         h(
           Action,
           {

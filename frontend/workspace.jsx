@@ -777,7 +777,7 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
               ? h(Trash, { state, command, onError: report, confirm })
               : item
                   ? h(Document, {
-                      key: JSON.stringify([state.scope_id, item.id]),
+                      key: JSON.stringify([state.scope_id, state.dataset_epoch, item.id]),
                       item,
                       state,
                       client,
@@ -846,7 +846,9 @@ function WorkspaceSource({ ctx, profile, sourceKey }) {
 }
 function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemIndex }) {
   const descriptionPrefix = useId();
-  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap(field => drafts.list(state.scope_id, field)) : [];
+  const recoverable = drafts ? ["content", "title", "property", "discussion"].flatMap(field => drafts.recoverable(state.scope_id, field)) : [];
+  const recoveryRows = new Map(recoverable.map(entry =>
+    [`${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}`, entry]));
   const pageRows = useMemo(() => items
     .filter(item => item.kind === "page" || item.kind === "database")
     .map(item => {
@@ -874,11 +876,11 @@ function Home({ items, state, drafts, onOpen, create, setDialog, contexts, itemI
         h(
           "ul",
           null,
-          recoverable.map((entry) => {
+          [...recoveryRows].map(([key, entry]) => {
             const page = items.find((i) => i.id === entry.item_id);
             return h(
               "li",
-              { key: `${entry.field ?? "content"}:${entry.item_id}:${entry.property_id ?? ""}` },
+              { key },
               page
                 ? h(
                     Action,
@@ -1265,10 +1267,10 @@ function Document({
   const dialogVersions = localDialog === "section-version" ? sectionVersions : preRunVersions;
   const versionDialog = localDialog === "version" || localDialog === "section-version";
   const act = (fn) => void Promise.resolve().then(fn).catch(onError);
-  const safeSave = useCallback(
-    (html) => command("update_item", { id: item.id, patch: { content: html } }),
-    [command, item.id],
-  );
+  const scope = state.scope_id, generation = client.scopeVersion;
+  const safeSave = useCallback((html, baseContent) =>
+    client.savePageContent(item.id, html, baseContent, { scope, generation }),
+  [client, item.id, scope, generation]);
   const submitRun = async (explicitItemIds, review = null) => {
     client.assertCurrent();
     if (
@@ -1637,6 +1639,7 @@ function Document({
                   registerFlush: registerBodyFlush,
                   onError,
                   draftBuffer,
+                  datasetEpoch: state.dataset_epoch,
                   attachments: state.attachments,
                   onImage: async (file) => {
                     const data_base64 = await fileBase64(file);
