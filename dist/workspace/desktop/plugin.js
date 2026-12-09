@@ -2761,6 +2761,13 @@ var styles = `
   min-height: 49px;
   flex-wrap: wrap;
 }
+/* Full-page routes share the host's floating native caption band. Compact
+   frames already start below it; wider frames reserve its inherited width. */
+@media (min-width: 640px) {
+  .ws-topbar {
+    padding-inline-end: max(20px, calc(var(--window-controls-right, 0px) + 12px));
+  }
+}
 .ws-topbar h1 {
   display: flex;
   align-items: center;
@@ -10804,7 +10811,7 @@ async function activateWorkspaceBackend(ctx, host5, activationEpoch, publish = (
     if (!current()) continue;
     if (pluginRow(inventory).status === "enabled") return complete();
     if (host5.pluginDecisions?.get()?.workspace !== true)
-      throw new Error("Workspace backend is off. Turn Workspace on in Capabilities \u2192 Plugins to enable it.");
+      throw new Error("Workspace backend is off. Turn Workspace on in Plugins to enable it.");
     const request = (params) => host5.requestProfile(route, "plugins.manage", { ...params, profile: route.targetProfile });
     const afterMutation = () => {
       if (disposed) return false;

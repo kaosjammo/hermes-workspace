@@ -1,4 +1,8 @@
-# Local maintainer-feedback candidate (unpublished)
+# Historical maintainer-feedback candidate (0.1.2)
+
+This record describes the earlier repair candidate and its authority at the time.
+The current 0.1.3 integration and verification are documented in
+[Hermes v1 compatibility](V1-COMPATIBILITY.md).
 
 Local repair authority 1570216879409078316 continues the uncommitted candidate at
 HEAD `3eeb9986101a3d75c4f9cddc26bb5a3e31bcb9f5`. No staging, commits, publication,

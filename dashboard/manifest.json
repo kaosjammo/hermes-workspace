@@ -2,6 +2,6 @@
   "name": "workspace",
   "label": "Workspace",
   "description": "Local documents, tables and native Hermes comment workflow",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "api": "plugin_api.py"
 }

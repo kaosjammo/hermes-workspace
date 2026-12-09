@@ -41,6 +41,13 @@ export const styles = `
   min-height: 49px;
   flex-wrap: wrap;
 }
+/* Full-page routes share the host's floating native caption band. Compact
+   frames already start below it; wider frames reserve its inherited width. */
+@media (min-width: 640px) {
+  .ws-topbar {
+    padding-inline-end: max(20px, calc(var(--window-controls-right, 0px) + 12px));
+  }
+}
 .ws-topbar h1 {
   display: flex;
   align-items: center;

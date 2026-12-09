@@ -1,9 +1,16 @@
-"""Model-facing Workspace edit contract (internal call tickets are not model inputs)."""
+"""Workspace edit schema, including the host-injected call-ticket transport.
+
+Hermes validates modified arguments after pre-tool hooks. Declare the ticket
+without making it required: the native hook always replaces any supplied value,
+and the handler independently checks its recorded origin, payload and revocation.
+"""
 TOOL_SCHEMA = {
     'name': 'workspace_apply',
     'description': 'Apply scoped Workspace edits and per-comment outcomes. Prefer revision-bound patch.content_edits with exact unique before/after ranges for local fixes; full patch.content is for genuinely page-wide changes. Never resolves comments or widens captured item scope.',
     'parameters': {'type': 'object', 'additionalProperties': False,
         'properties': {'run_id': {'type': 'string'},
+            '_workspace_call': {'type': 'string', 'pattern': '^[a-f0-9]{48}$',
+                'description': 'Omit this field. Workspace supplies a one-use ticket through its native hook; model-supplied values never grant edit authority.'},
             'edits': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'additionalProperties': False,
                 'properties': {'item_id': {'type': 'string'}, 'patch': {'type': 'object', 'additionalProperties': False,
                     'description': 'Use content_edits for local fixes. Copy exact content_revision fields from captured context; never combine content and content_edits.',

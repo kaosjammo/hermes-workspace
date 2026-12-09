@@ -1,7 +1,8 @@
-"""Synthetic provider-free qualification of the real reference host loader/executor.
+"""Provider-free qualification of the selected real Hermes loader and executor.
 
-This is NOT minimum-release, native Desktop or provider acceptance. The source
-checkout reports version unknown; no version, permissions or isolation override.
+Normal conversations deliver hooks through the in-process or isolated PluginHost
+carrier. Provider replies and profiles are synthetic; native Desktop and live
+provider acceptance remain separate.
 """
 import json
 from pathlib import Path
@@ -84,9 +85,20 @@ class PublicOuterExecutorTests(PublicRunsFixture, unittest.TestCase):
         self.assertIn('error', json.loads(result), result)
         self.assertEqual(self.store.backup_snapshot(), before)
 
+    def test_outer_hook_replaces_model_supplied_ticket_before_strict_schema_validation(self):
+        self.turn()
+        args = {'run_id': self.run['id'], 'edits': self.proposal()['edits'],
+                'replies': self.proposal()['replies'], '_workspace_call': '0' * 64}
+        result = self.dispatch(args=args)
+        self.assertNotIn('error', json.loads(result), result)
+        state = self.store.snapshot()
+        self.assertEqual(state['items'][0]['content'], '<p>After.</p>')
+        self.assertEqual(len(state['runs'][0]['operation_receipts']), 1)
+        self.assertTrue(all(not c['resolved'] for c in state['comments']
+                            if c['id'] in self.run['comment_ids']))
+
     def compress_current_turn(self):
-        self.db.publish_compression_child(parent_session_id='thread-a', child_session_id='outer-compressed', source='local',
-            messages=[{'role':'user','content':'Synthetic compressed context'}], require_compression_lease=False)
+        self.compress_session('thread-a', 'outer-compressed')
         self.agent.session_id = 'outer-compressed'
         self.assertEqual(self.flow.native.require_session(self.agent.session_id), 'thread-a')
 

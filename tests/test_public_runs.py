@@ -17,7 +17,9 @@ class PublicRunsFixture:
         self.db.create_session('thread-a', source='local')
         self.db.create_session('thread-b', source='local')
         self.store = Store(self.home)
-        self.flow = PublicRuns(self.home, store=self.store, native=PublicSessions(self.home, db=self.db))
+        # Use the production read-only path. The fixture owns a separate writer;
+        # compatibility SessionDB handles no longer expose profile identity.
+        self.flow = PublicRuns(self.home, store=self.store, native=PublicSessions(self.home))
         self.page = self.store.execute('create_item', {'kind': 'page', 'title': 'Synthetic', 'content': '<p>Before.</p>'})
         self.other = self.store.execute('create_item', {'kind': 'page', 'title': 'Other', 'content': '<p>Other.</p>'})
         self.comments = [self.store.execute('add_comment', {'item_id': self.page['id'], 'text': text}) for text in ['Change this.', 'Previously answered.']]
@@ -27,6 +29,26 @@ class PublicRunsFixture:
 
     def tearDown(self):
         self.db.close(); self.tmp.cleanup()
+
+    def compress_session(self, parent, child):
+        """Seed native compression through the public API of the selected host."""
+        try:
+            from persistence_assembly import open_persistence, profile_scope
+        except ModuleNotFoundError as exc:
+            if exc.name != 'persistence_assembly':
+                raise
+            self.db.publish_compression_child(parent_session_id=parent,
+                child_session_id=child, source='local',
+                messages=[{'role': 'user', 'content': 'Synthetic compressed context'}],
+                require_compression_lease=False)
+        else:
+            from persistence.conversation.lineage import CompressionChild
+            from persistence.conversation.messages import NewMessage
+            with open_persistence(profile_scope(home=self.home)) as store:
+                store.lineage.publish_compression_child(parent,
+                    CompressionChild(session_id=child, source='local'),
+                    [NewMessage(role='user', content='Synthetic compressed context')],
+                    require_compression_lease=False)
 
     def prepare(self):
         prepared = self.flow.prepare(self.page['id'], 'thread-a', principal_id='synthetic-profile-owner')
