@@ -72,7 +72,7 @@ export async function activateWorkspaceBackend(ctx, host, activationEpoch, publi
     // Default loading must preserve a backend opt-out. An explicit Desktop On
     // decision authorizes enabling this package, including after an app restart.
     if (host.pluginDecisions?.get()?.workspace !== true)
-      throw new Error('Workspace backend is off. Turn Workspace on in Capabilities → Plugins to enable it.');
+      throw new Error('Workspace backend is off. Turn Workspace on in Plugins to enable it.');
     const request = params => host.requestProfile(route, 'plugins.manage', { ...params, profile: route.targetProfile });
     const afterMutation = () => {
       if (disposed) return false;

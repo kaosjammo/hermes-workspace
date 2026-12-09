@@ -37,8 +37,7 @@ class NativeObservationTests(PublicRunsFixture, unittest.TestCase):
 
     def test_public_compression_lineage_preserves_thread_but_explicit_forks_are_not_authority(self):
         self.bind()
-        self.db.publish_compression_child(parent_session_id='thread-a', child_session_id='compressed', source='local',
-            messages=[{'role':'user','content':'Synthetic compressed context'}], require_compression_lease=False)
+        self.compress_session('thread-a', 'compressed')
         self.assertEqual(self.flow.native.require_session('compressed'), 'thread-a')
         self.post(session_id='compressed')
         self.db.create_session('fork', source='local', parent_session_id='thread-a')

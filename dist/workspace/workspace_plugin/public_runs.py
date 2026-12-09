@@ -1,52 +1,20 @@
 """Plugin-owned final saves over public session and native hook contracts.
 
 Local candidate under qualification. Authority, effects and receipts use the
-plugin Store's single transaction; native reads use public SessionDB methods.
+plugin Store's single transaction; native reads use public profile storage.
 Missing, stale or revoked lifecycle bindings independently refuse effects.
 """
 from contextlib import contextmanager
 import hashlib
 import json
 import secrets
-from pathlib import Path
 
 from .run_journal import RunJournal, TERMINAL
 from .proposals import parse_proposal, validate_proposal
+from .session_storage import PublicSessions
 
 _PROTOCOL = 'workspace-public-hooks-v1'
 _SUCCESS = {'text_response(finish_reason=stop)', 'text_response(finish_reason=end_turn)'}
-
-
-class PublicSessions:
-    def __init__(self, profile_home, *, db=None):
-        self.profile_home = Path(profile_home).resolve()
-        self._db = db
-
-    @contextmanager
-    def database(self):
-        if self._db is not None:
-            if Path(self._db.db_path).resolve() != self.profile_home / 'state.db':
-                raise ValueError('Native database does not belong to this Workspace profile')
-            yield self._db
-            return
-        path = self.profile_home / 'state.db'
-        if not path.is_file():
-            raise ValueError('Create or select a native thread before Address')
-        from hermes_state import SessionDB
-        db = SessionDB(path, read_only=True)
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def require_session(self, session_id):
-        if not isinstance(session_id, str) or not session_id:
-            raise ValueError('An exact native stored session id is required')
-        with self.database() as db:
-            if db.get_session(session_id) is None:
-                raise ValueError('Native thread is unavailable in this profile')
-            lineage = db.get_compression_lineage(session_id)
-            return lineage[0] if lineage else session_id
 
 
 def _origin(session_id, task_id, turn_id):

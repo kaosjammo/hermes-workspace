@@ -16,8 +16,7 @@ class PublicRepair01Tests(PublicRunsFixture, unittest.TestCase):
         super().tearDown()
 
     def compress(self, parent='thread-a', child='compressed'):
-        self.db.publish_compression_child(parent_session_id=parent, child_session_id=child, source='local',
-            messages=[{'role':'user','content':'Synthetic compressed context'}], require_compression_lease=False)
+        self.compress_session(parent, child)
         self.assertEqual(self.flow.native.require_session(child), 'thread-a')
         return child
 

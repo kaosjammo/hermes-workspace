@@ -53,8 +53,13 @@ class NativeProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         from hermes_constants import reset_hermes_home_override
+        from gateway.run_runtime import _retire_profile_authority
         await self.connection.close()
-        self.store._db.close()
+        self.assertTrue(await _retire_profile_authority(self.authority, timeout=5))
+        if hasattr(self.store, 'close_all_db_handles'):
+            self.store.close_all_db_handles()
+        else:
+            self.store._db.close()
         reset_hermes_home_override(self.home_token)
         self.temp.cleanup()
 
@@ -276,7 +281,6 @@ class AdapterCanonicalSourceTests(unittest.IsolatedAsyncioTestCase):
         from gateway.owner_identity import host_owner_subject
         from hermes_constants import set_hermes_home_override, reset_hermes_home_override
         from hermes_cli.profiles import _get_profiles_root
-        from hermes_state_local import POLICY_PREFIX
         root=Path(__file__).resolve().parents[1]
         profiles=_get_profiles_root(); profiles.mkdir(parents=True,exist_ok=True)
         temp=tempfile.TemporaryDirectory(prefix='workspace-adapter-',dir=profiles)
@@ -285,6 +289,9 @@ class AdapterCanonicalSourceTests(unittest.IsolatedAsyncioTestCase):
         runner=None; connection=None; child=None; calls=[]; summary=None; transitions=[]; receipt=None
         process_ownership.reserve([home])
         def policy_source(authority,sid):
+            if hasattr(authority, 'persistence'):
+                return authority.persistence.bindings.receipt(sid).policy['source']
+            from hermes_state_local import POLICY_PREFIX
             with authority.db._read_ctx() as conn:
                 raw=conn.execute('SELECT value FROM state_meta WHERE key=?',(POLICY_PREFIX+sid,)).fetchone()
             return json.loads(raw[0])['policy']['source']
@@ -402,9 +409,15 @@ finally{flow.dispose();reader.close();process.stdin.pause();}
                 'picker_controls':{'stored_id':stored_id,'hidden_ids':hidden_ids},'native_feed_transitions':transitions,
                 'native_modules':{n:{'path':sys.modules[n].__file__,'sha256':hashlib.sha256(Path(sys.modules[n].__file__).read_bytes()).hexdigest()}
                     for n in ('gateway.session_controls','gateway.session_policy','gateway.session_authority')},'home':str(home)}
-            with authority.db._read_ctx() as conn:
-                receipt['native_admissions']=conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0]
-                receipt['native_turn_leases']=conn.execute('SELECT COUNT(*) FROM session_turn_leases').fetchone()[0]
+            if hasattr(authority, 'persistence'):
+                native_store = authority.persistence
+                receipt['native_admissions'] = sum(len(native_store.admissions.list(
+                    session_id=sid, pending_only=False)) for sid in native_store.bindings.local_session_ids())
+                receipt['native_turn_leases'] = len(native_store.coordination.list_active_turn_lease_ids())
+            else:
+                with authority.db._read_ctx() as conn:
+                    receipt['native_admissions']=conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0]
+                    receipt['native_turn_leases']=conn.execute('SELECT COUNT(*) FROM session_turn_leases').fetchone()[0]
             if summary and summary.get('ok'):
                 receipt['native_gui_policy_source']=policy_source(authority,summary['gui_id'])
                 receipt['native_cli_policy_source']=policy_source(authority,cli_id)

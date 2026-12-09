@@ -4,7 +4,7 @@
 
 Workspace keeps the material you are working on beside your Hermes conversations. Write a brief, organise a chapter outline, or track a project's records in a typed database. Select a passage, leave feedback, and explicitly ask Hermes to address the unresolved comments without handing it unrestricted access to the rest of your workspace.
 
-> **Local, unpublished repair candidate.** See [maintainer repair status and qualification boundaries](docs/LOCAL-MAINTAINER-REPAIR.md). Source/catalog pins and version are unchanged; this working copy is uncommitted.
+> **Hermes v1 compatibility update (0.1.3).** See [integration changes and verification](docs/V1-COMPATIBILITY.md). Historical 0.1.2 repair and release receipts remain separately documented.
 
 > **Development preview.** This local candidate retains the full Workspace feature set. The capabilities below describe the implementation. They are not a certificate of native Electron acceptance, successful live-provider editing or catalogue approval. See [Compatibility and qualification](#compatibility-and-qualification).
 
@@ -122,7 +122,7 @@ The canonical backup includes items and hierarchy, properties and relations, com
 - SQLite transactions, revision checks and captured connection/profile/dataset identities protect application writes from stale operations. Local storage is not encryption or isolation from other tools running as the same OS user.
 - There is no separate Workspace account service, cloud converter, plugin telemetry service or plugin-managed credential store.
 - Explicit native agent work may send authorised document and comment context to your configured model provider. Local storage does not mean offline inference. Hermes owns tool policy and approvals.
-- Native thread reads use public `SessionDB.get_session` and `get_compression_lineage` with a read-only connection. Workspace authority, one-use call consumption, effects and receipts share a plugin-owned SQLite transaction. Workspace Stop durably revokes before requesting exact-admission native cancellation. Edits accepted before revocation can remain as accurately reported partial work, with pre-run Restore; physical-click-time native Stop linearisation is not claimed.
+- Native thread reads use the public persistence repositories with an explicitly scoped, read-only handle on Hermes v1. An isolated legacy `SessionDB` adapter supports Hermes 0.23. Workspace authority, one-use call consumption, effects and receipts share a plugin-owned SQLite transaction. Workspace Stop durably revokes before requesting exact-admission native cancellation. Edits accepted before revocation can remain as accurately reported partial work, with pre-run Restore; physical-click-time native Stop linearisation is not claimed.
 
 ### Local shared workspaces and independent executors
 
@@ -132,13 +132,15 @@ The package includes backend primitives for explicit local-profile memberships, 
 
 ## Compatibility and qualification
 
-The manifest declares Hermes `>=0.23.0`. The renderer checks the installed backend through profile-scoped host APIs before registering Workspace navigation. Default loading respects a backend opt-out; an explicit Desktop On decision can request activation of an already installed package through the host's admitted API. It does not install the plugin into every profile.
+Workspace 0.1.3 targets the released Hermes v1.0.0 and retains Hermes `>=0.23.0` support through a deliberate legacy adapter. It replaces removed native storage calls and supports v1's strict validation of hook-modified tool arguments. See the [v1 compatibility record](docs/V1-COMPATIBILITY.md) for exact host identity, checks and remaining qualification boundaries.
+
+The renderer checks the installed backend through profile-scoped host APIs before registering Workspace navigation. Default loading respects a backend opt-out; an explicit Desktop On decision can request activation of an already installed package through the host's admitted API. Open **Hermes Market → Plugins** in the redesigned shell, or **Capabilities → Plugins** in the classic shell. Navigation appears on the redesigned rail or classic sidebar. This does not install the plugin into every profile.
 
 This is a development preview submitted for catalogue review. Current submission tracking is [issue #13](https://github.com/kaosjammo/hermes-workspace/issues/13).
 
 Source tests cover editor structure, comments, navigation, typed data, converters, backup/restore and native-authority boundaries. Some native lifecycle tests deliberately use synthetic terminal records. Their presence is not proof that those tests passed on this submission, and synthetic completion is not a successful live-provider run.
 
-The independent documentation audit was static. The local repair candidate builds its Desktop bundle normally from maintained source, with repeated build identity and source/package/dist parity recorded in [maintainer repair status](docs/LOCAL-MAINTAINER-REPAIR.md). Published-snapshot receipts remain historical in [release status](docs/RELEASE-STATUS.md). Same-candidate provider-positive saved editing, active-provider Stop, full restart/compaction/approval lifecycle behaviour, native visual acceptance and macOS/Windows execution require separate evidence. Older catalogue-check totals and earlier demo media are not acceptance receipts for this candidate.
+The Desktop bundle builds normally from maintained source. Current v1 checks are recorded in [v1 compatibility](docs/V1-COMPATIBILITY.md); earlier repair and published-snapshot receipts remain historical in [release status](docs/RELEASE-STATUS.md). Scripted-provider tests are distinct from external-provider acceptance, and Linux results do not establish macOS/Windows execution. Older catalogue-check totals and earlier demo media are not acceptance receipts for this release.
 
 ## Build from source
 
@@ -157,7 +159,7 @@ The build writes `desktop/plugin.js` and performs the configured browser-module 
 python3 scripts/package.py --output .local/dist
 ```
 
-The package includes the Desktop bundle, authenticated API, Python backend, declared tool/hooks and dependency declarations. Use an isolated environment for dependency preparation and catalogue validation, not a live installation. The historical submitted bundle remains available at source pin `3eeb9986101a3d75c4f9cddc26bb5a3e31bcb9f5`. This unpublished candidate rebuilds the whole Desktop bundle normally from maintained frontend source, including the approved paragraph behaviour. Dependency symlinks retain checkout-relative module labels, and repeated builds must match. No installed or published snapshot was replaced.
+The package includes the Desktop bundle, authenticated API, Python backend, declared tool/hooks and dependency declarations. Use an isolated environment for dependency preparation and catalogue validation. The historical submitted bundle remains available at source pin `3eeb9986101a3d75c4f9cddc26bb5a3e31bcb9f5`. Version 0.1.3 rebuilds the whole Desktop bundle normally from maintained frontend source, including the approved paragraph behaviour. Dependency symlinks retain checkout-relative module labels, and repeated builds must match.
 
 
 ## Review and distribution
